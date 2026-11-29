@@ -944,7 +944,8 @@ static uint16_t *thumbPixels = nullptr;  // thumbSlotCount x ART_THUMB_BYTES, wh
 // handshakes need the memory (archive.org's certificate check failed
 // without it).
 static uint8_t thumbSlotCount = 0;
-static uint8_t thumbSlotsWanted() { return artFetchRunning() ? 1 : THUMB_SLOTS; }
+// (With PSRAM the cache is there, so it needn't shrink.)
+static uint8_t thumbSlotsWanted() { return artFetchRunning() && !ESP.getPsramSize() ? 1 : THUMB_SLOTS; }
 static void dropThumbPixels() {
   free(thumbPixels);
   thumbPixels = nullptr;

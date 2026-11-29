@@ -239,13 +239,19 @@ private:
   size_t pending = 0;
 };
 
-// Decoding runs in its own task on core 0 (above the library indexer's
-// priority), so drawing on core 1 can never starve it. Everything that touches
-// the decoder, file or output takes `lock`.
-#define AUDIO_TASK_PRIORITY 3  // indexer is 1, Arduino loop (core 1) is 1
-#define AUDIO_TASK_CORE 0
+// Decoding runs in its own task on core 1, above the Arduino loop (the UI,
+// priority 1), so drawing can never delay it: the UI only gets the time the
+// decoder leaves (about 80%). It used to be on core 0, but the WiFi driver's
+// task runs there above everything (priority 23) and held it off for ~200 ms
+// while connecting, longer than the output's ~78 ms. The read-ahead task
+// stays on core 0: its ring holds seconds of audio, so WiFi or the indexer
+// can't starve it. Everything that touches the decoder, file or output takes
+// `lock`.
+#define AUDIO_TASK_PRIORITY 3  // Arduino loop (core 1) is 1
+#define AUDIO_TASK_CORE 1
 #define AUDIO_IDLE_MS 4        // sleep when the output is full (~78 ms buffered)
-#define READER_TASK_PRIORITY 2 // above the indexer, so it gets the card next
+#define READER_TASK_PRIORITY 2 // above the indexer (1), so it gets the card next
+#define READER_TASK_CORE 0
 
 static SemaphoreHandle_t lock = nullptr;
 
@@ -641,7 +647,7 @@ void audioInit() {
   xTaskCreatePinnedToCore(audioTask, "audio", 3072, nullptr, AUDIO_TASK_PRIORITY, &audioTaskHandle,
                           AUDIO_TASK_CORE);
   xTaskCreatePinnedToCore(readerTask, "audioread", 2560, nullptr, READER_TASK_PRIORITY,
-                          &readerTaskHandle, AUDIO_TASK_CORE);
+                          &readerTaskHandle, READER_TASK_CORE);
 }
 
 void audioStop() {

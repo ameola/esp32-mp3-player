@@ -8,6 +8,7 @@
 #include <esp_http_client.h>
 #include <esp_netif.h>
 #include <esp_wifi.h>
+#include <mbedtls/platform.h>
 #include <new>
 #include <time.h>
 
@@ -81,7 +82,14 @@ uint32_t wanted[WANT_MAX];
 uint8_t wantCount = 0;
 uint32_t wantGen = LIB_NONE;
 
-uint32_t freeHeap() { return heap_caps_get_free_size(MALLOC_CAP_8BIT); }
+// Internal RAM: WiFi and TLS can only use that (PSRAM doesn't count here).
+uint32_t freeHeap() { return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
+
+// With PSRAM the player keeps its engine (its big buffers are in PSRAM) and
+// there's internal RAM left for WiFi and TLS: passes run while music plays.
+// Without (the WROOM-32), a pass needs the engine released, so only while
+// nothing plays.
+bool whilePlaying() { return ESP.getPsramSize() > 0; }
 
 // Sleeps up to ms; false if a stop was requested.
 bool nap(uint32_t ms) {
@@ -1248,7 +1256,11 @@ Outcome fetchLyrics(uint32_t key, const String &artist, const String &title, uin
       break;
     }
   }
-  if (status == 404) {
+  // Not found, or (other 4xx, 429 is handled above) a request LRCLIB won't
+  // take for this song, e.g. "J-file" by The Whitlams always got 400: asking
+  // again won't change the answer, so it's marked like a miss and retried
+  // when misses are.
+  if (status >= 400 && status < 500) {
     return LyricStore::put(key, LYR_NONE, 0, 0, today()) ? O_NONE : O_NET_ERROR;
   }
   if (status != 200) return O_NET_ERROR;
@@ -1321,7 +1333,7 @@ int lyricsFor(LibReader &songs, uint32_t id, uint32_t shown, uint32_t total, Pas
 // cover, no WiFi); artist photos; songs' lyrics. Songs the player asked
 // lyrics for go first.
 PassResult runPass() {
-  if (!audioReleaseEngine()) return P_BUSY;  // music started meanwhile
+  if (!whilePlaying() && !audioReleaseEngine()) return P_BUSY;  // music started meanwhile
   // Lyrics steps and picture steps each have their files open only while
   // they run: a TLS handshake (LRCLIB, archive.org) needs every KB.
   const bool withLyrics = lyricsOn();
@@ -1550,8 +1562,23 @@ String artCoverPath(const char *albumArtist, const char *album) {
   return keyPath(albumKey(albumArtist ? albumArtist : "", album), "jpg");
 }
 
+// mbedTLS allocations: a TLS connection holds ~45 KB (two 16 KB record
+// buffers, the peer's certificate, the handshake state), all in internal RAM
+// by this core's build. With PSRAM, blocks of 1 KB and up go there instead
+// (as ESP-IDF's MBEDTLS_EXTERNAL_MEM_ALLOC would); the ESP32's AES and SHA
+// units don't use DMA, so they work on PSRAM buffers. That leaves room for
+// WiFi and TLS beside the playing engine.
+static void *tlsCalloc(size_t n, size_t size) {
+  const size_t bytes = n * size;
+  if (bytes >= 1024) {
+    if (void *p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM)) return p;
+  }
+  return heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
 void artFetchInit() {
   audioSetBeforeRestore(artFetchStop);
+  if (ESP.getPsramSize()) mbedtls_platform_set_calloc_free(tlsCalloc, heap_caps_free);
 }
 
 bool artFetchEnabled() {
@@ -1563,7 +1590,7 @@ void artFetchSetEnabled(bool on) {
 }
 
 void artFetchTick() {
-  if (audioState() == PLAYING || libraryIndexing()) {
+  if ((audioState() == PLAYING && !whilePlaying()) || libraryIndexing()) {
     idleSince = 0;
     return;
   }

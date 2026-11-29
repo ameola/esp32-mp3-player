@@ -6,10 +6,12 @@
 // "<key>.no" marker, retried after 30 days. <key> is a hash of album artist
 // and album name, so the cache survives library rebuilds.
 //
-// Runs in a background task on core 0, only while no music plays: WiFi and
-// TLS need about 90 KB, which the player only has with the audio engine
-// released (audioReleaseEngine). Pressing play stops a download within a few
-// seconds and rebuilds the engine (audioSetBeforeRestore hook).
+// Runs in a background task on core 0. With PSRAM it also runs while music
+// plays (TLS's big buffers go to PSRAM). Without (WROOM-32), only while no
+// music plays: WiFi and TLS need about 90 KB, which the player only has with
+// the audio engine released (audioReleaseEngine); pressing play then stops a
+// download within a few seconds and rebuilds the engine
+// (audioSetBeforeRestore hook).
 #include <Arduino.h>
 
 void artFetchInit();                  // once, in setup()

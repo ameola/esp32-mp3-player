@@ -36,7 +36,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app --build-pr
 | `Config.h` | Pins, clocks, tuning, layout, colors |
 | `Lcd` | Raw-SPI display driver and off-screen canvas |
 | `Touch` | FT6336U polling |
-| `AudioPlayer` | MP3 playback on core 0: read-ahead task, Helix decoder task, always-on block-written I2S output |
+| `AudioPlayer` | MP3 playback: read-ahead task (core 0), Helix decoder task (core 1, above the UI), always-on block-written I2S output |
 | `Text` | Character conversion for the ASCII font |
 | `Tags` | ID3 tag reader (title, artist, album, album artist, track, disc, year) and MP3 length (Xing/VBRI, TLEN, CBR estimate) |
 | `CardFile` | Direct FatFs file access (faster than Arduino `File` for tag reading) |
@@ -51,7 +51,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app --build-pr
 | `CardSettings` | Per-card settings file (`/.mp3player/settings.txt`): album art downloads on or off |
 | `WifiSetup` | First-run WiFi screen: network list, on-screen keyboard, connection test; credentials in NVS |
 | `ArtScan` | Serial `artscan`: survey of the album art on the card (embedded pictures and folder images) |
-| `ArtFetch` | Downloads while no music plays: songs' lyrics (LRCLIB), album covers (MusicBrainz search, Cover Art Archive 250 px) and artist photos (Deezer), cache in `/.mp3player/art` |
+| `ArtFetch` | Downloads (while music plays too, with PSRAM): songs' lyrics (LRCLIB), album covers (MusicBrainz search, Cover Art Archive 250 px) and artist photos (Deezer), cache in `/.mp3player/art` |
 | `LyricStore` | Downloaded lyrics in one card file, `/.mp3player/lyrics.dat`: a 16,384-slot index (key, text position, kind, date) and the texts |
 | `ArtView` | Draws a cover JPEG from the card with the ESP32 ROM's TJpgDec decoder, block by block straight to the LCD (~4 KB while drawing); makes the 30 px list thumbnails (progressive JPEGs from their DC scan) |
 | `ThumbStore` | All list thumbnails in one 16 MB file (`/.mp3player/art/thumbs.dat`), read with a seek and one 2 KB read |
@@ -125,14 +125,20 @@ How it stays workable at that size, and things to keep if you change it:
 - **Sort-key patch.** Each build keeps its sorted title and artist keys (`title.keys`, `artist.keys`). The next build drops the songs of changed folders, shifts the ids of the rest, and merges in the freshly sorted changed songs. It's used when at least half the songs are kept, and falls back to a full sort if the keys are missing or corrupt, the folder order changed, or the build resumed.
 - **Memory.** The player has about 100 KB of byte-addressable heap free while it decodes (with WiFi linked, which costs 25 KB of static RAM), and the heap is fragmented. Sort buffers are sized from what's free, small working arrays check before they grow, and running out of memory fails the build instead of the player.
 - **Retries.** A failed build is retried up to 3 times, resuming from its last checkpoint (every 256 songs).
-- **CPU.** The indexer runs on core 0 above the idle task and sleeps one tick every 50 ms so the watchdog stays fed. Audio also runs on core 0, at higher priority; the UI has core 1 to itself.
+- **CPU.** The indexer runs on core 0 above the idle task and sleeps one tick every 50 ms so the watchdog stays fed. The card read-ahead also runs on core 0, at higher priority. The decoder runs on core 1 above the UI (it takes about 20% of that core), since core 0 also has WiFi's driver task, which ran above the decoder for ~200 ms while connecting.
 - **Sorter memory.** Each sorter reserves its run table and temp-file handle when it starts. Grown later, they needed 5 KB blocks that no longer existed once reading songs had fragmented the heap (a full sort makes ~300 runs).
 - **Compact file objects.** This core's FatFs is built for 4 KB sectors, so a `FIL` carries a 4 KB buffer, but an SD card's sectors are 512 bytes and FatFs only uses that much of it. `cardNewFil()` allocates `FIL`s with a 512-byte buffer once the mount shows 512-byte sectors, and the card is mounted with one VFS file slot instead of five (each reserves a 4 KB `FIL`; nothing uses Arduino `File` now). Together with reading the song file through FatFs directly, this freed about 35 KB while playing.
 - **Tag reading** uses a 2 KB block cache: about 29 small reads per real song become about 2 card reads (7.3 to 5.2 ms per song).
 
 ## Album Art Downloads
 
-WiFi and TLS need about 90 KB, more than the player has free while it decodes (about 100 KB, with nothing left for the library or the screen), and WiFi connecting causes audio gaps (its driver runs on core 0 far above the decoder). So downloads only run while no music plays, with the audio engine released (about 45 KB more):
+**On the WROVER (PSRAM), downloads also run while music plays.** Three things made that work:
+- the decoder task moved to core 1: on core 0 the WiFi driver's task (priority 23) held it off for about 200 ms while connecting, longer than the ~78 ms the output holds, and the speaker went silent each time. (Handing WiFi a pre-derived PSK to skip its PBKDF2 didn't remove the gap, and the router then refused the connection.)
+- mbedTLS's blocks of 1 KB and up go to PSRAM (`mbedtls_platform_set_calloc_free`, like ESP-IDF's external-memory option): an open TLS connection had left 18 KB of internal RAM, now about 53 KB. Internal RAM while playing: about 138 KB before WiFi, 67 KB with WiFi up.
+- the engine stays up (its ring and the library are in PSRAM), and the list's thumbnail cache no longer shrinks during a pass.
+Measured: a whole pass (WiFi connect, lyrics requests, the picture steps) with music playing and the list scrolling, no underruns and no output gap over 16 ms.
+
+On the WROOM-32 (no PSRAM) WiFi and TLS need about 90 KB, more than the player has free while it decodes (about 100 KB, with nothing left for the library or the screen). So there downloads only run while no music plays, with the audio engine released (about 45 KB more):
 
 - **WiFi** is started through ESP-IDF directly (`esp_wifi_init` with fewer buffers, no A-MPDU, no Arduino event task: about 43 KB) and power save off (it made every TLS round trip wait for a beacon: 5-7 s handshakes became about 3 s). Everything created for a pass is freed after it, except lwIP's task (about 7 KB, once).
 - **Search** over plain HTTP (`musicbrainz.org/ws/2/release-group`), one request every 2 s (closer together, MusicBrainz answers about half with 503), retried on 503:
@@ -154,7 +160,7 @@ WiFi and TLS need about 90 KB, more than the player has free while it decodes (a
 
 ## Lyrics Downloads
 
-LRCLIB (`lrclib.net/api/get`, free, no account) finds a song by artist, title and length (within 2 s); 404 if it has no lyrics. In a sample of 40 songs from this library it had 33, 27 of them timed. It's HTTPS only, and the player has no memory for TLS while it decodes, so lyrics come in the same idle pass as album art:
+LRCLIB (`lrclib.net/api/get`, free, no account) finds a song by artist, title and length (within 2 s); 404 if it has no lyrics. A 404, or any other 4xx but 429 (a few songs always get 400), is stored as a miss, so the song isn't asked for again every pass. In a sample of 40 songs from this library it had 33, 27 of them timed. It's HTTPS only, and the player has no memory for TLS while it decodes, so lyrics come in the same idle pass as album art:
 
 - **Order**: songs the player asked for first (Now Playing opened on a song without lyrics), then every song, then the pictures. A pass stops when music plays; the next one skips what's known (one index lookup per song).
 - **One TLS connection per pass**, kept open between songs: the first request takes about 2.3 s (the handshake), the rest about 0.4 s. LRCLIB drops a kept connection every hundred or so requests; the next handshake waits 1.5 s, since straight away the heap is still fragmented by the old one.
@@ -174,7 +180,7 @@ The list area uses the panel's hardware vertical scrolling (VSCRDEF / VSCRSADD):
 
 Playback never depends on the UI loop:
 
-- **Decoder task** (core 0, priority 3, above the indexer): Helix decoder (`AudioGeneratorMP3a`), decodes ahead until the output is full, then sleeps a few ms. About 21% of a core.
+- **Decoder task** (core 1, priority 3, above the UI's loop): Helix decoder (`AudioGeneratorMP3a`), decodes ahead until the output is full, then sleeps a few ms. About 21% of a core.
 - **Read-ahead task** (core 0, priority 2): keeps 256 KB of the song file in PSRAM (6.5 s at 320 kbps, 16 s at 128 kbps; 12 KB of internal RAM without PSRAM). The card can be held for seconds by others: the indexer's writes, or a name lookup in a folder of thousands of files (FatFs scans the whole folder with the volume locked: 1-2 s in a folder of a few thousand songs). The decoder only ever reads from RAM. It fills at full speed in 8 KB reads up to 32 KB ahead, then in 2 KB reads with 6 ms pauses, since each read holds the SPI bus the screen shares and the screen waits for it between lines.
 - **Opening by cluster**: the library keeps each song's first cluster (captured while the folder is listed, `SongRecord.startCluster`), and the player opens the file from it (`cardOpenCluster`) instead of by path: FatFs finds a name by scanning its folder with the card held, 1.7 s for a song in a folder of a few thousand, now 1 ms. Seeking and resuming reopen the same way. Clusters are only trusted while the library matches the card: any change to the files is caught by the start-up check and the library is rebuilt with fresh ones; with no cluster (0) the path is used.
 - **Waiting for the ring**: after a song starts, the `.lrc` lookups (the lyrics page and the download pass's "wanted" check) wait until the ring is full (`audioReadAheadSettled`), so a slow lookup can't run the song dry. FatFs matches names ignoring case, so one lookup covers `.lrc` and `.LRC`.
@@ -183,7 +189,7 @@ Playback never depends on the UI loop:
 - Serial `audiostat` reports, since the last one and without pausing the UI: decode load, the DMA queue's low point, the longest decode step, the decoder's longest wait for its lock, the longest gap between writes to I2S, underruns, frames and decode errors.
 - Serial `audiocpu` shows decode time, underruns (the output running dry: an audible gap) and the read-ahead low-water mark over 3 s; `[scroll]` lines include the underrun count.
 
-- **Released while idle.** For album art downloads the decoder and the read-ahead ring are freed (`audioReleaseEngine`, only while stopped or paused); `audioPlay` / `audioResume` rebuild them, and a paused song reopens at its byte position. The decoder's loop guards against a false frame sync right after such a seek (Helix then reports 0 channels and the library would divide by zero).
+- **Released while idle** (WROOM-32 only). For album art downloads the decoder and the read-ahead ring are freed (`audioReleaseEngine`, only while stopped or paused); `audioPlay` / `audioResume` rebuild them, and a paused song reopens at its byte position. The decoder's loop guards against a false frame sync right after such a seek (Helix then reports 0 channels and the library would divide by zero).
 
 Measured with music playing and a full library rebuild running: no underruns; scrolling about 20 fps or better, slower for moments while the sort is busy on the card.
 
