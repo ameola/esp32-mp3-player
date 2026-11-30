@@ -10,6 +10,7 @@
 #include <esp_heap_caps.h>
 #include <new>
 #include <AudioGeneratorMP3a.h>
+#include <libhelix-mp3/mp3common.h>  // MP3DecInfo: its bit reservoir, cleared per song
 #include <AudioOutputI2S.h>
 
 #include "Config.h"
@@ -520,6 +521,23 @@ static PrefetchSource *audioFile = nullptr;
 // (validSamples = outputSamps / lastChannels). Such a frame is skipped.
 class Mp3Decoder : public AudioGeneratorMP3a {
 public:
+  // The library's begin() keeps the last song's leftovers: its unread
+  // bytes (up to 1.6 KB), the rest of its last frame (played first: ~17 ms
+  // of the old song) and Helix's bit reservoir. Decoding into the new file
+  // from there met false frame headers, and the sync search steps a byte at
+  // a time: ~300 errors, a glitch on every skip.
+  bool begin(AudioFileSource *source, AudioOutput *out) override {
+    buffValid = 0;
+    lastFrameEnd = 0;
+    validSamples = 0;
+    curSample = 0;
+    if (hMP3Decoder) {
+      MP3DecInfo *d = static_cast<MP3DecInfo *>(hMP3Decoder);
+      d->mainDataBegin = 0;
+      d->mainDataBytes = 0;
+    }
+    return AudioGeneratorMP3a::begin(source, out);
+  }
   bool ok() const { return hMP3Decoder != nullptr; }
 
   bool loop() override {
