@@ -84,6 +84,17 @@ static Level &level() {
   return t.stack[t.depth - 1];
 }
 
+// The Albums tab is a grid of covers, three to a row. The list machinery
+// (scrolling, snapping, the strip) works on its rows as on any list's: a
+// grid row is one list row, taller, so two fill the list area. (A grid row
+// is taller than the canvas, so it's composed in slices.)
+#define GRID_COLS 3
+#define GRID_ROW_H (LIST_AREA_H / 2)  // 104
+static bool isGrid(const Level &l) { return l.kind == L_ALBUMS; }
+static int16_t listRowH() { return isGrid(level()) ? GRID_ROW_H : uiRowH(); }
+#undef ROW_H
+#define ROW_H (listRowH())
+
 static void resetTabs() {
   static const char *const labels[TAB_COUNT] = {"Songs", "Artists", "Albums", "Folders", "Settings"};
   static const ListKind roots[TAB_COUNT] = {L_SONGS, L_ARTISTS, L_ALBUMS, L_FOLDER, L_SETTINGS};
@@ -508,6 +519,12 @@ static int32_t levelCount(const Level &l) {
     case L_SEARCH_LIST: return l.param < SC_COUNT ? searchIds[l.param].size() : 0;
   }
   return 0;
+}
+
+// Rows on screen: a grid's rows hold GRID_COLS entries.
+static int32_t listRowCount(const Level &l) {
+  const int32_t n = levelCount(l);
+  return isGrid(l) ? (n + GRID_COLS - 1) / GRID_COLS : n;
 }
 
 static const JumpTable *levelJump(const Level &l) {
@@ -964,8 +981,10 @@ static int thumbLookups = THUMB_LOOKUPS_PER_FRAME;
 static uint32_t thumbMissing[THUMB_MISSING];
 static uint8_t thumbMissingNext = 0;
 
+static void gridPicsForget();
 static void releaseThumbs() {
   dropThumbPixels();
+  gridPicsForget();
   memset(thumbMissing, 0, sizeof(thumbMissing));  // pictures may have arrived meanwhile
   thumbStore.retry();                             // and the store been created
 }
@@ -1037,19 +1056,20 @@ static void heroFree() {
   hero = HeroInfo();
 }
 
-// 30 px thumbnail to 60 px, bilinear.
-static void enlargeThumb(const uint16_t *src, uint16_t *dst) {
-  for (int y = 0; y < HERO_PHOTO; y++) {
-    const float fy = max(0.0f, (y + 0.5f) / 2 - 0.5f);
+// 30 px thumbnail to size x size (60: page header, 64: album grid), bilinear.
+static void enlargeThumb(const uint16_t *src, uint16_t *dst, int size = HERO_PHOTO) {
+  const float k = static_cast<float>(ART_THUMB) / size;
+  for (int y = 0; y < size; y++) {
+    const float fy = max(0.0f, (y + 0.5f) * k - 0.5f);
     const int y0 = min<int>(fy, ART_THUMB - 1), y1 = min<int>(y0 + 1, ART_THUMB - 1);
     const uint8_t ty = (fy - y0) * 15;
-    for (int x = 0; x < HERO_PHOTO; x++) {
-      const float fx = max(0.0f, (x + 0.5f) / 2 - 0.5f);
+    for (int x = 0; x < size; x++) {
+      const float fx = max(0.0f, (x + 0.5f) * k - 0.5f);
       const int x0 = min<int>(fx, ART_THUMB - 1), x1 = min<int>(x0 + 1, ART_THUMB - 1);
       const uint8_t tx = (fx - x0) * 15;
       const uint16_t top = uiBlend(src[y0 * ART_THUMB + x0], src[y0 * ART_THUMB + x1], tx);
       const uint16_t bottom = uiBlend(src[y1 * ART_THUMB + x0], src[y1 * ART_THUMB + x1], tx);
-      dst[y * HERO_PHOTO + x] = uiBlend(top, bottom, ty);
+      dst[y * size + x] = uiBlend(top, bottom, ty);
     }
   }
 }
@@ -1353,7 +1373,193 @@ static void composeRow(int32_t index, const Row *row, int16_t rowTop) {
   }
 }
 
+// ---------------------------------------------------------------- Album grid
+// Three 64 px covers to a row, each with the album's name and artist below.
+// Entries come from a small cache by index, names already fitted. Covers
+// show the 30 px thumbnail enlarged at once; while the grid is at rest
+// gridTick() decodes the real JPEGs (visible rows first, then one row each
+// way), a cover per tick. Results are kept in PSRAM (8 KB each).
+#define GRID_PIC 64
+#define GRID_GAP 8
+#define GRID_PITCH (GRID_PIC + GRID_GAP)
+#define GRID_X0 ((LIST_W - GRID_COLS * GRID_PIC - (GRID_COLS - 1) * GRID_GAP) / 2)
+#define GRID_TOP 4
+#define GRID_PIC_BYTES (GRID_PIC * GRID_PIC * 2)
+
+struct GridItem {
+  int32_t index = -1;  // album.idx position, -1 free
+  uint32_t id = 0, key = 0;  // album id; cover key (0: none, e.g. "none")
+  uint16_t icon = ICON_ALBUM;  // placeholder
+  String name, artist;  // in full
+  String title, sub;    // fitted to the tile
+};
+#define GRID_ITEMS 18
+static GridItem gridItems[GRID_ITEMS];
+
+static const UiFont &gridTitleFont() { return uiStyle.large ? FONT_BODY : FONT_LABEL; }
+static const UiFont &gridSubFont() { return uiStyle.large ? FONT_SMALL : FONT_TAB; }
+
+static const GridItem *gridItem(int32_t i) {
+  if (i < 0 || i >= levelCount(level())) return nullptr;
+  GridItem &it = gridItems[i % GRID_ITEMS];
+  if (it.index == i) return &it;
+  it = GridItem();
+  uint32_t id;
+  AlbumRecord al;
+  ArtistRecord a;
+  if (!Catalog::albumByName(i, id) || !Catalog::album(id, al)) return nullptr;
+  it.index = i;
+  it.id = id;
+  it.name = al.name;
+  if (al.flags & (ALBUM_NONE | ALBUM_NONE_ALL)) {  // loose songs
+    it.icon = ICON_STACK;
+    it.sub = plural(al.songCount, "song");
+  } else {
+    it.artist = Catalog::artist(al.artistId, a) ? String(a.name) : String("");
+    it.key = artAlbumKey(it.artist.c_str(), al.name);
+    it.sub = it.artist.length() ? it.artist : plural(al.songCount, "song");
+  }
+  it.title = uiFitText(gridTitleFont(), it.name, GRID_PIC);
+  it.sub = uiFitText(gridSubFont(), it.sub, GRID_PIC);
+  return &it;
+}
+
+enum GridPicState : uint8_t {
+  GP_THUMB,       // enlarged thumbnail; the JPEG not tried yet
+  GP_THUMB_ONLY,  // enlarged thumbnail; no JPEG to decode
+  GP_JPEG,        // the cover itself
+  GP_NONE,        // nothing at all (placeholder)
+};
+struct GridPic {
+  uint32_t key = 0, used = 0;
+  uint16_t bg = 0;
+  uint8_t state = GP_NONE;
+  uint16_t *px = nullptr;  // GRID_PIC_BYTES in PSRAM, kept when the entry is reused
+};
+#define GRID_PICS 96
+static GridPic gridPics[GRID_PICS];
+static uint32_t gridPicClock = 0;
+static uint16_t *gridScratch = nullptr;  // no PSRAM: one picture at a time
+
+static GridPic *gridPicFind(uint32_t key) {
+  for (GridPic &p : gridPics) {
+    if (p.key == key && p.bg == pal.surface2) {
+      p.used = ++gridPicClock;
+      return &p;
+    }
+  }
+  return nullptr;
+}
+
+// An entry for `key` (its own, else a free or the least recently used one).
+static GridPic *gridPicSlot(uint32_t key) {
+  GridPic *slot = &gridPics[0];
+  for (GridPic &p : gridPics) {
+    if (p.key == key || !p.key) { slot = &p; break; }
+    if (p.used < slot->used) slot = &p;
+  }
+  if (!slot->px) slot->px = static_cast<uint16_t *>(heap_caps_malloc(GRID_PIC_BYTES, MALLOC_CAP_SPIRAM));
+  if (!slot->px) return nullptr;
+  slot->key = key;
+  slot->bg = pal.surface2;
+  slot->used = ++gridPicClock;
+  return slot;
+}
+
+// Pictures that may be replaced by a download: looked at again.
+static void gridPicsForget() {
+  for (GridPic &p : gridPics) {
+    if (p.state != GP_JPEG) p.key = 0;
+  }
+}
+
+// The tile's picture, nullptr for the placeholder.
+static const uint16_t *gridPicture(const GridItem &it, bool atRest) {
+  if (!it.key) return nullptr;
+  if (GridPic *p = gridPicFind(it.key)) return p->state == GP_NONE ? nullptr : p->px;
+  bool missing;
+  const uint16_t *thumb = thumbFor(it.key, atRest, &missing);
+  if (!thumb) return nullptr;  // none (gridTick tries the JPEG), or not this frame
+  if (GridPic *p = gridPicSlot(it.key)) {
+    enlargeThumb(thumb, p->px, GRID_PIC);
+    p->state = GP_THUMB;
+    return p->px;
+  }
+  if (!gridScratch && !(gridScratch = static_cast<uint16_t *>(malloc(GRID_PIC_BYTES)))) return nullptr;
+  enlargeThumb(thumb, gridScratch, GRID_PIC);
+  return gridScratch;
+}
+
+// The playing song's album, as cover keys (0: none).
+static void playingAlbumKeys(uint32_t &key, uint32_t &key2) {
+  key = key2 = 0;
+  if (playIndex < 0 || current.album.isEmpty()) return;
+  const String album = current.album.substring(0, sizeof(AlbumRecord::name) - 1);
+  const String &artist = current.albumArtist.length() ? current.albumArtist : current.artist;
+  key = artAlbumKey(artist.length() ? artist.c_str() : "Unknown Artist", album.c_str());
+  if (current.albumArtist.isEmpty()) key2 = artAlbumKey("Various Artists", album.c_str());
+}
+
+// Lines from.. (h of them, h <= CANVAS_H) of grid row `index`, into the
+// canvas from its top.
+static void composeGridSlice(int32_t index, int16_t from, int16_t h, bool atRest) {
+  canvas->fillRect(0, 0, LIST_W, h, pal.bg);
+  const UiFont &tf = gridTitleFont(), &sf = gridSubFont();
+  const int16_t py = GRID_TOP - from;
+  const int16_t b1 = py + GRID_PIC + 5 + tf.ascent, b2 = b1 + tf.descent + sf.ascent;
+  const int16_t radius = uiStyle.square ? 0 : 6;
+  uint32_t playKey, playKey2;
+  playingAlbumKeys(playKey, playKey2);
+  for (int c = 0; c < GRID_COLS; c++) {
+    const GridItem *it = gridItem(index * GRID_COLS + c);
+    if (!it) continue;
+    const int16_t x = GRID_X0 + c * GRID_PITCH;
+    if (py < h && py + GRID_PIC > 0) {
+      const uint16_t *px = gridPicture(*it, atRest);
+      if (px) {
+        uint16_t *buf = canvas->getBuffer();
+        const int16_t cw = canvas->width();
+        for (int16_t j = max<int16_t>(0, -py); j < GRID_PIC && py + j < h; j++) {
+          memcpy(buf + (py + j) * cw + x, px + j * GRID_PIC, GRID_PIC * 2);
+        }
+      } else {
+        canvas->fillRect(x, py, GRID_PIC, GRID_PIC, pal.surface2);
+        uiDrawIcon(ICONS_24, it->icon, x + (GRID_PIC - 24) / 2, py + (GRID_PIC - 24) / 2,
+                   it->icon == ICON_STACK ? pal.accent : pal.faint);
+      }
+      roundCorners(x, py, GRID_PIC, radius, pal.bg);
+    }
+    const bool playing = it->key && (it->key == playKey || it->key == playKey2);
+    if (b1 - tf.ascent < h && b1 + tf.descent > 0) {
+      uiDrawText(tf, it->title.c_str(), x, b1, playing ? pal.accent : pal.text, x, x + GRID_PIC);
+    }
+    if (b2 - sf.ascent < h && b2 + sf.descent > 0) {
+      uiDrawText(sf, it->sub.c_str(), x, b2, pal.dim, x, x + GRID_PIC);
+    }
+  }
+}
+
+// Grid row r on screen (at rest).
+static void drawGridRow(int r) {
+  const int16_t rowY = LIST_Y + r * GRID_ROW_H;
+  if (rowY >= LIST_END) return;
+  const int32_t index = level().top + r;
+  const int16_t rowH = min<int16_t>(GRID_ROW_H, LIST_END - rowY);
+  for (int16_t s = 0; s < rowH; s += CANVAS_H) {
+    const int16_t n = min<int16_t>(CANVAS_H, rowH - s);
+    composeGridSlice(index, s, n, true);
+    if (r == 0 && s == 0 && levelCount(level()) == 0) {
+      uiDrawText(FONT_SMALL, Catalog::songCount() ? "Nothing here" : "No MP3 files found", 10, 24, pal.dim);
+    }
+    listBlit(0, rowY + s, LIST_W, n);
+  }
+}
+
 static void drawRow(int r) {
+  if (isGrid(level())) {
+    drawGridRow(r);
+    return;
+  }
   const Level &l = level();
   const int32_t index = l.top + r;
   const int16_t rowY = LIST_Y + r * ROW_H;
@@ -1379,8 +1585,9 @@ static void drawRow(int r) {
 static int stripLetter(const Level &l, const JumpTable *j) {
   int current = -1;
   if (j) {
+    const uint32_t first = isGrid(l) ? l.top * GRID_COLS : l.top;  // the first entry on screen
     for (int b = 0; b < 27; b++) {
-      if (static_cast<uint32_t>(l.top) >= j->start[b] && static_cast<uint32_t>(l.top) < j->start[b + 1]) {
+      if (first >= j->start[b] && first < j->start[b + 1]) {
         current = b;
       }
     }
@@ -1551,6 +1758,7 @@ static void clearRowCache() {
     rowCacheIndex[i] = -1;
     rowCache[i] = Row();
   }
+  for (GridItem &it : gridItems) it = GridItem();
 }
 
 static const Row *cachedRow(int32_t index) {
@@ -1580,6 +1788,13 @@ static void drawListBand(int32_t px, int16_t from, int16_t n) {
   while (line < end) {
     const int32_t index = line / ROW_H;
     const int16_t inRow = line % ROW_H;
+    if (isGrid(level())) {  // in canvas-sized slices
+      const int16_t h = min<int32_t>(min<int32_t>(ROW_H - inRow, end - line), CANVAS_H);
+      composeGridSlice(index, inRow, h, false);
+      listBlit(0, LIST_Y + (line - px), LIST_W, h);
+      line += h;
+      continue;
+    }
     const int16_t h = min<int32_t>(ROW_H - inRow, end - line);
     composeRow(index, cachedRow(index), -1);
     listBlit(0, LIST_Y + (line - px), LIST_W, h, inRow);
@@ -1615,7 +1830,7 @@ static void drawMovingList() {
 
 // Takes the list's rest position as the scroll origin.
 static void beginScroll() {
-  scrollCount = levelCount(level());
+  scrollCount = listRowCount(level());
   scrollPx = shownPx = level().top * ROW_H;
   // Normally the last page ends at the last row; page down can leave the
   // list further on, so allow staying there.
@@ -2722,7 +2937,7 @@ static void cycleRepeat() {
 }
 
 static void scrollTo(int32_t top) {
-  const int32_t count = levelCount(level());
+  const int32_t count = listRowCount(level());
   top = constrain(top, 0, max<int32_t>(0, count - 1));
   if (top != level().top) {
     level().top = top;
@@ -2745,7 +2960,7 @@ static void stripJump(int16_t y) {
   while (b < 26 && j->start[b] == j->start[b + 1]) {
     b++;  // empty letter: go to the next one that has entries
   }
-  scrollTo(j->start[b]);
+  scrollTo(isGrid(level()) ? j->start[b] / GRID_COLS : j->start[b]);
 }
 
 static void pushLevel(ListKind kind, uint32_t param, const String &title) {
@@ -2884,6 +3099,11 @@ static void playAll(const Level &l, bool shuffle) {
 static void tapRow(int r) {
   const Level l = level();  // copy: pushLevel changes level()
   const int32_t index = l.top + r;
+  if (isGrid(l)) {  // the tile under the finger (a gap: the nearer one)
+    const int col = constrain((pressX - GRID_X0 + GRID_GAP / 2) / GRID_PITCH, 0, GRID_COLS - 1);
+    if (const GridItem *it = gridItem(index * GRID_COLS + col)) pushLevel(L_ALBUM_SONGS, it->id, it->name);
+    return;
+  }
   Row row;
   if (index >= levelCount(l) || !levelRow(l, index, row)) {
     return;
@@ -3355,6 +3575,45 @@ static void heroTick() {
   }
 }
 
+// The album grid's covers, at rest: one JPEG per call, the visible rows
+// first, then a row below and one above (so a short scroll finds them).
+static void gridTick() {
+  if (!isGrid(level()) || listMoving() || nowOpen || searchOpen) return;
+  static uint16_t *decoded = nullptr;
+  const int32_t rows = listRowCount(level()), top = level().top;
+  static const int8_t kOrder[] = {0, 1, 2, -1};
+  for (int8_t dr : kOrder) {
+    const int32_t row = top + dr;
+    if (row < 0 || row >= rows) continue;
+    for (int c = 0; c < GRID_COLS; c++) {
+      const GridItem *it = gridItem(row * GRID_COLS + c);
+      if (!it || !it->key) continue;
+      GridPic *p = gridPicFind(it->key);
+      if (!p) {  // not drawn yet (a row off screen), or no thumbnail
+        gridPicture(*it, true);
+        p = gridPicFind(it->key);
+      }
+      if (p && p->state != GP_THUMB) continue;  // done
+      if (!decoded) decoded = static_cast<uint16_t *>(heap_caps_malloc(GRID_PIC_BYTES, MALLOC_CAP_SPIRAM));
+      if (!decoded) return;  // no PSRAM: thumbnails only
+      const uint32_t t0 = millis();
+      const bool ok = artDecodeJpeg(cardPath(artCoverPath(it->artist.c_str(), it->name.c_str())), decoded,
+                                    GRID_PIC, pal.surface2);
+      const bool hadThumb = p != nullptr;
+      if (!p && !(p = gridPicSlot(it->key))) return;
+      if (ok) {
+        memcpy(p->px, decoded, GRID_PIC_BYTES);
+        p->state = GP_JPEG;
+      } else {
+        p->state = hadThumb ? GP_THUMB_ONLY : GP_NONE;
+      }
+      Serial.printf("[grid] cover %ld %s in %lu ms\n", row * GRID_COLS + c, ok ? "decoded" : "none", millis() - t0);
+      if (ok && dr >= 0 && dr < 2) drawRow(dr);
+      return;
+    }
+  }
+}
+
 void uiTick() {
   const uint32_t sleepMs = uiSleepMs(uiStyle.sleep);
   if (!lastTouchAt) lastTouchAt = millis();
@@ -3403,6 +3662,7 @@ void uiTick() {
   if (!listMoving() && !touchDown && millis() - lastTouchAt > 300) Catalog::warmStep();
   if (!listMoving() && !nowOpen) {
     heroTick();
+    if (!touchDown && millis() - lastTouchAt > 300) gridTick();
     marqueeTick(listMarquee);
   }
   if (nowOpen) {

@@ -60,10 +60,11 @@ arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app --build-pr
 ## Using It
 
 - Copy `.mp3` files anywhere on the card (folders up to 8 deep). Cards must be FAT32: this ESP32 core's FAT library has exFAT disabled, so large cards need reformatting.
-- Tabs along the bottom: **Songs** (all songs A-Z), **Artists** (artist → albums → songs, or "All songs"), **Albums** (A-Z → songs in track order), **Folders** (the card's folders), **Settings**. Tapping the current tab goes back to its top.
+- Tabs along the bottom: **Songs** (all songs A-Z), **Artists** (artist → albums → songs, or "All songs"), **Albums** (a grid of covers, three to a row, A-Z → songs in track order), **Folders** (the card's folders), **Settings**. Tapping the current tab goes back to its top.
 - The header shows where you are (a back arrow below a tab's top, or the tab's name and count) and, on the right, library status and the WiFi state (lit while album art downloads).
 - Swipe the list to scroll it; flick it to make it coast (it slows down and settles on a row). Flicking again while it's still moving adds speed, for crossing long lists quickly. Touching a moving list stops it.
 - Drag or tap the A-Z strip on the right of Songs, Artists and Albums to jump to a letter.
+- The Albums grid shows each cover's 30 px thumbnail enlarged at once; when the grid is at rest the real covers are decoded (64 px, about 150 ms each: the visible rows, then one row below and one above) and kept in PSRAM (96 covers, 8 KB each), so scrolling back is instant. The playing album's name is in the accent colour.
 - Tapping a song plays it (on release, if the finger didn't move); next/previous and auto-advance follow the list it was started from (the album, the artist, the folder, or all songs). "Previous" restarts the current song if it is past the start. With nothing playing, play starts the list on screen.
 - Rows show the title and artist from the file's ID3 tags, cleaned (see Library Clean-up; track numbers in album lists) and the song length. Files without a title tag show their file name. The built-in font is ASCII only: accented Latin letters are shown without accents (é → e), and other characters show as `?`.
 - The mini player above the tabs shows the playing song with its cover, play/pause and next, and a progress line. Tap it for **Now Playing**: the cover, title and artist, a seek bar with elapsed / total time (estimated from the playback position in the file), previous / play / next and the volume slider (0–10). The arrow at its top left closes it.
