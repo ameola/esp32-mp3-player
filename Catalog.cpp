@@ -1,6 +1,7 @@
 #include "Catalog.h"
 
 #include "LibStore.h"
+#include "PsramBuf.h"
 
 namespace Catalog {
 
@@ -112,7 +113,7 @@ bool song(uint32_t id, Track &out) {
 }
 
 static String readName(uint32_t offset, uint16_t len) {
-  static char buf[1025];
+  static char *const buf = psramArray<char>(1025);
   len = min<uint16_t>(len, 1024);
   if (len == 0 || !names.readBytes(sizeof(LibHeader) + offset, buf, len)) {
     return "";

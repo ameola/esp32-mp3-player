@@ -30,6 +30,7 @@
 #include "ThumbStore.h"
 #include "UiTheme.h"
 #include "WifiSetup.h"
+#include "PsramBuf.h"
 
 namespace {
 
@@ -76,7 +77,7 @@ bool albumsSkipped = false;       // artFetchArtistsNow: this pass started past 
 uint32_t lastMbRequest = 0;
 uint32_t lastDzRequest = 0;
 ThumbStore store;  // the pass's handle (the UI has its own)
-uint16_t thumbPixels[ART_THUMB * ART_THUMB];
+uint16_t *thumbPixels = nullptr;  // PSRAM; ensureBuffers()
 uint32_t passGen = LIB_NONE;
 std::atomic<uint32_t> picturesFrom{0};  // cursor where the picture steps begin (after lyrics)
 std::atomic<uint32_t> lyricsSaved{0};
@@ -634,7 +635,13 @@ const char kCoverRoot[] =
 "6hSW1/IWaas6dg==\n"
 "-----END CERTIFICATE-----\n";
 
-uint8_t httpBuf[1024];
+constexpr size_t HTTP_BUF = 1024;
+uint8_t *httpBuf = nullptr;  // PSRAM; ensureBuffers()
+
+void ensureBuffers() {  // from the download tasks, before anything uses them
+  if (!thumbPixels) thumbPixels = psramArray<uint16_t>(ART_THUMB * ART_THUMB);
+  if (!httpBuf) httpBuf = psramArray<uint8_t>(HTTP_BUF);
+}
 bool logTiming = true;
 
 template <typename Sink>
@@ -674,7 +681,7 @@ int httpGet(const String &url, Sink sink, const char *caPem = nullptr) {
     }
     if (status == 200) {
       int n;
-      while ((n = esp_http_client_read(c, reinterpret_cast<char *>(httpBuf), sizeof(httpBuf))) > 0) {
+      while ((n = esp_http_client_read(c, reinterpret_cast<char *>(httpBuf), HTTP_BUF)) > 0) {
         if (stopRequested || !sink(httpBuf, n)) {
           status = stopRequested ? -1 : 0;
           break;
@@ -1532,12 +1539,14 @@ PassResult runPass() {
 
 void fetchTask(void *) {
   const uint32_t t0 = millis();
+  ensureBuffers();
   const PassResult r = runPass();
   store.close();
   wifiStop();
   btDownloadDone();
   static const char *const names[] = {"done", "stopped", "no WiFi", "network errors", "busy"};
-  Serial.printf("[art] pass ended (%s) after %lu s; free %u\n", names[r], (millis() - t0) / 1000, freeHeap());
+  Serial.printf("[art] pass ended (%s) after %lu s; free %u, stack left %u\n", names[r], (millis() - t0) / 1000,
+                freeHeap(), uxTaskGetStackHighWaterMark(nullptr));
   if (r == P_DONE && albumsSkipped) cursor = 0;  // albums still to do
   else if (r == P_DONE) finishedGen = passGen;
   if (r == P_DONE) albumsSkipped = false;
@@ -1679,6 +1688,7 @@ bool updDownload() {
 }
 
 void updateTask(void *) {
+  ensureBuffers();
   updError = "";
   PassResult w = ensureWifi();
   if (w != P_DONE) {
@@ -1692,6 +1702,7 @@ void updateTask(void *) {
     updState = updDownload() ? UPD_INSTALLED : UPD_FAILED;
   }
   if (updState == UPD_FAILED) Serial.printf("[update] failed: %s\n", updError.c_str());
+  Serial.printf("[update] stack left %u\n", uxTaskGetStackHighWaterMark(nullptr));
   wifiStop();
   btDownloadDone();
   updTask = nullptr;

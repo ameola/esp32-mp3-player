@@ -10,6 +10,7 @@
 
 #include "CardFile.h"
 #include "Text.h"
+#include "PsramBuf.h"
 
 const char *const kLibFileNames[LF_TYPE_COUNT] = {
   "",            // unused (0)
@@ -362,7 +363,7 @@ bool LibReader::verify() {
   if (!open_) {
     return false;
   }
-  static uint8_t buf[2048];
+  static uint8_t *const buf = psramArray<uint8_t>(2048);
   uint32_t left = header_.recordCount * header_.recordSize + header_.extraSize;
   uint32_t crc = 0;
   if (whole_) {

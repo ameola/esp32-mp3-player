@@ -38,8 +38,9 @@
 #endif
 
 // The library code nests folder walks and file objects; 8 KB (the default)
-// is tight.
-SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+// is tight. Peak use measured ~6.1 KB (Serial "mem": browsing, covers,
+// Now Playing, WiFi setup); the indexer has its own task.
+SET_LOOP_TASK_STACK_SIZE(10 * 1024);
 
 enum AppState {
   NO_CARD,        // waiting for a card (tap to retry)
@@ -337,7 +338,18 @@ static void serviceSerialCommands() {
     } else if (line == "mem") {
       Serial.print(memLog);
       memStep("now", false);
-      Serial.printf("[mem] loop task stack unused: %u of 16384 bytes\n", uxTaskGetStackHighWaterMark(nullptr));
+      Serial.printf("[mem] internal: free %u, lowest %u, largest %u\n", heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                    heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                    heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+      // Every task's stack: the least it has had left since it started.
+      TaskStatus_t *tasks = static_cast<TaskStatus_t *>(malloc(32 * sizeof(TaskStatus_t)));
+      const UBaseType_t n = tasks ? uxTaskGetSystemState(tasks, 32, nullptr) : 0;
+      String out = "[mem] stack left:";
+      for (UBaseType_t i = 0; i < n; i++) {
+        out += String(" ") + tasks[i].pcTaskName + " " + tasks[i].usStackHighWaterMark;
+      }
+      free(tasks);
+      Serial.println(out);
     } else if (line == "wifisetup") {  // show the setup screen again
       artFetchStop();
       appState = WIFI_SETUP;

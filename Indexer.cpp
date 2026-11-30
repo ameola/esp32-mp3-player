@@ -14,6 +14,7 @@
 #include "Library.h"
 #include "Tags.h"
 #include "Text.h"
+#include "PsramBuf.h"
 
 #define SORT_LIMIT 256         // folders with more entries are listed in directory order (always, so
                                // builds agree: the sort-key patch needs the same folder order)
@@ -150,7 +151,7 @@ static void report(const IndexOptions &o, const char *phase, uint32_t done, uint
 }
 
 static String readName(LibReader &names, uint32_t offset, uint16_t len) {
-  static char buf[MAX_PATH_BYTES + 1];
+  static char *const buf = psramArray<char>(MAX_PATH_BYTES + 1);
   len = std::min<uint16_t>(len, MAX_PATH_BYTES);
   if (len == 0 || !names.readBytes(sizeof(LibHeader) + offset, buf, len)) {
     return "";
@@ -213,7 +214,7 @@ public:
       return false;
     }
     uint8_t h[16];
-    static char buf[MAX_PATH_BYTES + 1];
+    static char *const buf = psramArray<char>(MAX_PATH_BYTES + 1);
     uint16_t len;
     if (!get(h, 16)) {
       return false;
@@ -1561,7 +1562,7 @@ static void checkFolder(const IndexOptions &o, char *path, size_t len, uint16_t 
 }
 
 static void quickFingerprint(const IndexOptions &o, Fingerprint &fp) {
-  static char path[MAX_PATH_BYTES + 2];
+  static char *const path = psramArray<char>(MAX_PATH_BYTES + 2);
   path[0] = 0;
   checkFolder(o, path, 0, 0, 0, fp);
 }

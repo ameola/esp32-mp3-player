@@ -23,6 +23,7 @@
 #include <SD.h>
 #include <esp_heap_caps.h>
 #include "ThumbStore.h"
+#include "PsramBuf.h"
 
 // ================================================================ Navigation model
 // Each tab has its own stack of levels; switching tabs returns to where you
@@ -1717,7 +1718,7 @@ static int stripShown = -2;  // letter highlighted on screen (-1: none, -2: hidd
 // between the shift and the re-send. Kept composed here (5.8 KB), rebuilt
 // only when its letters change.
 static bool nowOpen = false;  // Now Playing is up (its code is further down)
-static uint16_t stripBuf[STRIP_W * LIST_AREA_H];
+static uint16_t *stripBuf = nullptr;              // in PSRAM: only sent, a few times a second at most
 static int stripBuiltFor = -3;                 // highlighted letter it was built with
 static const JumpTable *stripBuiltTable = nullptr;
 static bool stripStale = true;                 // theme changed
@@ -1733,6 +1734,7 @@ static void listPush(int16_t x, int16_t y, int16_t w, int16_t h, const uint16_t 
 }
 
 static void buildStrip(const JumpTable *j, int current) {
+  if (!stripBuf) stripBuf = psramArray<uint16_t>(STRIP_W * LIST_AREA_H);
   for (uint32_t i = 0; i < STRIP_W * LIST_AREA_H; i++) stripBuf[i] = pal.bg;
   if (j) {
     const int perChunk = 6;  // 6 letters x 7 px = 42 px, fits the canvas

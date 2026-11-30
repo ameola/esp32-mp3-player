@@ -1,6 +1,7 @@
 #include "Tags.h"
 
 #include "Text.h"
+#include "PsramBuf.h"
 
 const char *durationSourceName(DurationSource source) {
   switch (source) {
@@ -338,7 +339,7 @@ bool readTags(TagSource &src, TagInfo &tags) {
   const uint32_t fileSize = src.size();
   tags.audioEnd = fileSize - (hasV1 ? 128 : 0);
 
-  static uint8_t window[SYNC_WINDOW];
+  static uint8_t *const window = psramArray<uint8_t>(SYNC_WINDOW);
   size_t windowLen = 0;
   uint32_t windowPos = 0;
   uint32_t framePos = 0;
