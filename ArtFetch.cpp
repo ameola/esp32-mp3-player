@@ -7,6 +7,7 @@
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_netif.h>
+#include <esp_sntp.h>
 #include <esp_wifi.h>
 #include <mbedtls/platform.h>
 #include <new>
@@ -16,6 +17,7 @@
 #include "ArtScan.h"
 #include "ArtView.h"
 #include "AudioPlayer.h"
+#include "Bluetooth.h"
 #include "CardFile.h"
 #include "Catalog.h"
 #include "Config.h"
@@ -46,7 +48,7 @@ namespace {
 #define LRC_INTERVAL_MAX_MS 3000
 #define LYRICS_MAX 12288             // longest text kept (as the player reads .lrc files)
 #define WANT_MAX 8                   // songs to look up lyrics for first
-#define MIN_FREE_FOR_WIFI 90000      // WiFi ~43 KB + TLS ~45 KB
+#define MIN_FREE_FOR_WIFI 80000      // WiFi + TLS took ~73 KB of internal RAM (mbedTLS mostly in PSRAM)
 #define HTTP_TIMEOUT_MS 5000         // also bounds how long a stop request waits
 #define TASK_STACK 8192              // TLS handshake runs on it
 // Pause between card lookups of the steps that use no network (artist
@@ -565,7 +567,14 @@ bool wifiStart() {
     vTaskDelay(pdMS_TO_TICKS(50));
   }
   // Certificates are checked against dates (and .no markers age by them).
-  configTime(0, 0, "pool.ntp.org", "time.google.com");
+  // (SNTP directly, not configTime(): its time zone code pulls ~1.8 KB of
+  // libc into IRAM, which Bluetooth needs.)
+  if (!esp_sntp_enabled()) {
+    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_setservername(1, "time.google.com");
+    esp_sntp_init();
+  }
   while (time(nullptr) < 1700000000 && millis() - t0 < 35000 && !stopRequested) vTaskDelay(pdMS_TO_TICKS(100));
   Serial.printf("[art] WiFi connected to %s in %lu ms, clock %s, free %u\n", ssid.c_str(), millis() - t0,
                 time(nullptr) > 1700000000 ? "set" : "NOT set", freeHeap());
@@ -923,11 +932,15 @@ bool alreadyHandled(uint32_t key) {
   if (info.fsize < MARKER_SIZE) return false;  // from an older search
   const time_t now = time(nullptr);
   if (now < 1700000000) return true;  // clock not set yet: can't tell its age
-  struct tm t = {};
-  t.tm_year = (info.fdate >> 9) + 80;
-  t.tm_mon = ((info.fdate >> 5) & 15) - 1;
-  t.tm_mday = info.fdate & 31;
-  return difftime(now, mktime(&t)) < MISSING_RETRY_DAYS * 86400.0;
+  // The marker's FAT date as days since 1970 (civil-from-days inverse; no
+  // mktime(), whose time zone code would sit in IRAM).
+  int y = (info.fdate >> 9) + 1980;
+  const int m = (info.fdate >> 5) & 15, d = info.fdate & 31;
+  y -= m <= 2;
+  const int era = y / 400, yoe = y - era * 400;
+  const int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const long days = era * 146097L + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+  return now / 86400 - days < MISSING_RETRY_DAYS;
 }
 
 // True if the album (or artist) has its own picture. Makes sure its
@@ -1304,6 +1317,12 @@ enum PassResult { P_DONE, P_STOPPED, P_NO_WIFI, P_NET, P_BUSY };
 
 PassResult ensureWifi() {
   if (wifiUp) return P_DONE;
+  // Bluetooth's stack holds the memory WiFi needs: it steps aside (not
+  // while the headphones play music).
+  if (!btPauseForDownload()) {
+    Serial.println("[art] waits: music is playing in the headphones");
+    return P_BUSY;
+  }
   if (freeHeap() < MIN_FREE_FOR_WIFI) {
     Serial.printf("[art] not enough memory for WiFi (%u free)\n", freeHeap());
     return P_BUSY;
@@ -1516,6 +1535,7 @@ void fetchTask(void *) {
   const PassResult r = runPass();
   store.close();
   wifiStop();
+  btDownloadDone();
   static const char *const names[] = {"done", "stopped", "no WiFi", "network errors", "busy"};
   Serial.printf("[art] pass ended (%s) after %lu s; free %u\n", names[r], (millis() - t0) / 1000, freeHeap());
   if (r == P_DONE && albumsSkipped) cursor = 0;  // albums still to do
@@ -1662,7 +1682,9 @@ void updateTask(void *) {
   updError = "";
   PassResult w = ensureWifi();
   if (w != P_DONE) {
-    updError = w == P_NO_WIFI ? "Couldn't connect to WiFi" : "Not enough memory";
+    updError = w == P_NO_WIFI ? "Couldn't connect to WiFi"
+               : w == P_BUSY && btHeadphonesConnected() ? "Pause the headphones' music first"
+                                                       : "Not enough memory";
     updState = UPD_FAILED;
   } else if (!updInstall) {
     updState = !updCheck() ? UPD_FAILED : compareVersions(updVersion, FIRMWARE_VERSION) > 0 ? UPD_AVAILABLE : UPD_CURRENT;
@@ -1671,6 +1693,7 @@ void updateTask(void *) {
   }
   if (updState == UPD_FAILED) Serial.printf("[update] failed: %s\n", updError.c_str());
   wifiStop();
+  btDownloadDone();
   updTask = nullptr;
   vTaskDelete(nullptr);
 }
@@ -1754,8 +1777,15 @@ void artFetchTick() {
     idleSince = 0;
     return;
   }
+  // Headphones connected: never while they play, and only after a longer
+  // pause (a pass disconnects them for its WiFi).
+  const bool headphones = btHeadphonesConnected();
+  if (headphones && audioState() == PLAYING) {
+    idleSince = 0;
+    return;
+  }
   if (!idleSince) idleSince = millis() | 1;
-  if (task || !enabled || millis() - idleSince < IDLE_BEFORE_MS) return;
+  if (task || updTask || !enabled || millis() - idleSince < (headphones ? 120000u : IDLE_BEFORE_MS)) return;
   if (finishedGen == Catalog::generation() && !(wantCount && lyricsOn())) return;
   if (retryAt && static_cast<int32_t>(millis() - retryAt) < 0) return;
   retryAt = 0;

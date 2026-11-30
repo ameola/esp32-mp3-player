@@ -54,3 +54,15 @@ bool audioEngineReleased();
 // Called (from the task asking to play) before the engine is rebuilt, so
 // whatever is using the memory can give it back first. It may block.
 void audioSetBeforeRestore(void (*fn)());
+
+// Output to Bluetooth headphones instead of the speaker (Bluetooth.cpp turns
+// it on while an A2DP stream runs). False if its 64 KB ring can't be had.
+bool audioSetBluetooth(bool on);
+bool audioBluetooth();
+// For the A2DP source's data callback: len bytes of 44.1 kHz 16-bit stereo,
+// silence where the decoder hasn't caught up. Returns len.
+int32_t audioBtRead(uint8_t *buf, int32_t len);
+uint32_t audioBtUnderruns();  // the headphones' ring ran dry while playing
+// Called (from the task asking) before a song starts or resumes: Bluetooth
+// brings the headphones back if a download had them off. It may block.
+void audioSetBeforePlay(void (*fn)());

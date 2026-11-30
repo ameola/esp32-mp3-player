@@ -5,6 +5,7 @@
 
 #include "CardFile.h"
 #include <atomic>
+#include "Bluetooth.h"  // btOnAtBoot()
 #include <driver/gpio.h>
 #include <esp_heap_caps.h>
 #include <new>
@@ -44,8 +45,9 @@ uint32_t statLockWaitMaxUs = 0;        // longest wait of the decoder task for `
 uint32_t statGapMaxUs = 0;             // longest time between two writes while playing
 uint32_t statDecodeErrors = 0, statFrames = 0;  // frames Helix refused / decoded
 
+static volatile bool speakerIdle = false;  // the music goes to Bluetooth: I2S plays silence on purpose
 static bool IRAM_ATTR onSendQueueOverflow(i2s_chan_handle_t, i2s_event_data_t *, void *) {
-  if (state == PLAYING && trackSamples > ringSamples) {
+  if (state == PLAYING && trackSamples > ringSamples && !speakerIdle) {
     underruns = underruns + 1;
   }
   return false;
@@ -91,6 +93,19 @@ struct Biquad {
   void clear() { x1 = x2 = y1 = y2 = 0; }
 };
 
+// Bluetooth output: while headphones stream, samples go to this ring
+// instead of I2S (which then plays silence), in stereo at 44.1 kHz, the one
+// rate the A2DP source's SBC encoder takes (other rates are resampled,
+// linearly). The A2DP task pulls from it (audioBtRead); one writer (the
+// decoder), one reader. 16384 frames: 0.37 s, in PSRAM.
+#define BT_RATE 44100
+#define BT_RING_FRAMES 16384
+static uint32_t *btRing = nullptr;
+static std::atomic<uint32_t> btHead{0}, btTail{0};  // frames written / read, ever (wrap at 2^32)
+static std::atomic<bool> btRoute{false};
+static volatile uint32_t btUnderruns = 0;
+static uint32_t btSpace() { return BT_RING_FRAMES - (btHead.load() - btTail.load()); }
+
 class ContinuousI2S : public AudioOutputI2S {
 public:
   // Bass and treble in dB (0, 0: off).
@@ -133,6 +148,12 @@ public:
   // repeat as a buzz while paused. Here the staged samples go out first,
   // then a whole ring of zeros (plus margin), waiting for room.
   void silence() {
+    if (btRoute) {  // the headphones' ring: dropped, so a pause or skip is heard at once
+      btTail.store(btHead.load());
+      btPhase = 0;
+      pending = 0;
+      return;
+    }
     if (!i2sOn) return;
     for (int tries = 0; pending && tries < 50; tries++) {
       drain();
@@ -168,6 +189,7 @@ public:
     }
     int16_t ms[2] = {sample[0], sample[1]};
     MakeSampleStereo16(ms);
+    if (btRoute) return consumeBt(ms);
     if (mono) {
       int32_t v = (ms[LEFTCHANNEL] + ms[RIGHTCHANNEL]) >> 1;
       if (toneOn) {
@@ -182,13 +204,31 @@ public:
   }
 
   bool loop() override {
-    drain();
+    if (!btRoute) drain();
     return true;
   }
 
   // True when no more samples fit until the DMA ring plays some out.
   bool full() const {
-    return pending == STAGE_SAMPLES;
+    return btRoute ? btSpace() < 256 : pending == STAGE_SAMPLES;
+  }
+
+  // Switches between the speaker (I2S) and the headphones' ring.
+  void route(bool bt) {
+    if (bt == btRoute) return;
+    if (bt) {
+      silence();  // the speaker: zeros from now on
+      btTail.store(btHead.load());
+      btRoute = true;
+      speakerIdle = true;
+    } else {
+      btRoute = false;
+      speakerIdle = false;
+      trackSamples = 0;  // the DMA ring holds silence: not a gap until it has had a ring's worth
+      btTail.store(btHead.load());
+    }
+    btPhase = 0;
+    retune();
   }
 
 private:
@@ -197,6 +237,45 @@ private:
   bool toneOn = false;
   float preamp = 1.0f;
   Biquad bass, treble;
+  Biquad bassR, trebleR;  // headphones: the right channel (left uses bass, treble)
+  // Resampling to BT_RATE: position between the previous and this input sample.
+  float btPhase = 0;
+  int16_t btPrev[2] = {0, 0};
+
+  static int16_t clamp16(float y) {
+    return y > 32767.0f ? 32767 : y < -32768.0f ? -32768 : static_cast<int16_t>(y);
+  }
+
+  bool consumeBt(int16_t ms[2]) {
+    if (btSpace() < 4) return false;  // the decoder offers it again
+    int16_t l = ms[LEFTCHANNEL], r = ms[RIGHTCHANNEL];
+    if (toneOn) {
+      l = clamp16(treble.run(bass.run(l * preamp)));
+      r = clamp16(trebleR.run(bassR.run(r * preamp)));
+    }
+    l = Amplify(l);
+    r = Amplify(r);
+    const uint32_t rate = hertz > 0 ? hertz : BT_RATE;
+    uint32_t head = btHead.load();
+    if (rate == BT_RATE) {
+      btRing[head % BT_RING_FRAMES] = (static_cast<uint32_t>(static_cast<uint16_t>(r)) << 16) | static_cast<uint16_t>(l);
+      head++;
+    } else {  // linear: outputs at btPhase steps of rate/BT_RATE input samples
+      const float step = static_cast<float>(rate) / BT_RATE;
+      while (btPhase < 1.0f) {
+        const int16_t ol = btPrev[0] + (l - btPrev[0]) * btPhase, orr = btPrev[1] + (r - btPrev[1]) * btPhase;
+        btRing[head % BT_RING_FRAMES] = (static_cast<uint32_t>(static_cast<uint16_t>(orr)) << 16) | static_cast<uint16_t>(ol);
+        head++;
+        btPhase += step;
+      }
+      btPhase -= 1.0f;
+    }
+    btPrev[0] = l;
+    btPrev[1] = r;
+    btHead.store(head);
+    trackSamples = trackSamples + 1;
+    return true;
+  }
 
   void retune() {
     toneOn = bassDb || trebleDb;
@@ -205,6 +284,8 @@ private:
     treble.shelf(true, min(TREBLE_HZ, rate * 0.45f), rate, trebleDb);
     bass.clear();
     treble.clear();
+    bassR = bass;
+    trebleR = treble;
     preamp = powf(10.0f, -max<int>(0, max(bassDb, trebleDb)) / 40.0f);
   }
 
@@ -565,7 +646,10 @@ static bool createEngine() {  // caller holds `lock`
   // PSRAM every frame's work goes through the cache it shares with flash and
   // the read-ahead ring, which costs time. Blocks over 4 KB normally go to
   // PSRAM; this raises that limit while the decoder allocates.
-  heap_caps_malloc_extmem_enable(32 * 1024);
+  // With Bluetooth on (its stack needs ~60 KB of internal RAM) the decoder
+  // stays in PSRAM after all: more CPU, on the core it has to itself.
+  static const bool btOn = btOnAtBoot();
+  if (!btOn) heap_caps_malloc_extmem_enable(32 * 1024);
   mp3 = audioFile && audioFile->ok() ? new (std::nothrow) Mp3Decoder() : nullptr;
   heap_caps_malloc_extmem_enable(4096);  // CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL
   if (!mp3 || !mp3->ok()) {
@@ -701,7 +785,13 @@ static bool clusterLooksRight(uint32_t cluster, uint32_t fileSize, uint32_t audi
   return ok && ((b[0] == 0xFF && (b[1] & 0xE0) == 0xE0) || (audioStart == 0 && !memcmp(b, "ID3", 3)));
 }
 
+static void (*beforePlay)() = nullptr;
+void audioSetBeforePlay(void (*fn)()) {
+  beforePlay = fn;
+}
+
 bool audioPlay(const char *path, uint32_t startOffset, uint32_t startCluster, uint32_t fileSize) {
+  if (beforePlay) beforePlay();
   audioStop();
   playError = "";
   // Checked once per song; seeks and resumes reuse it (their offset is mid-song).
@@ -747,6 +837,7 @@ void audioPause() {
 }
 
 void audioResume() {
+  if (state == PAUSED && beforePlay) beforePlay();
   if (state == PAUSED && !engineUp) {  // paused, then released for an art download
     const String path = currentPath;
     const uint32_t pos = resumePos;
@@ -800,6 +891,44 @@ void audioSetVolumeLimit(uint8_t percent) {
 
 int audioVolume() {
   return volume;
+}
+
+bool audioSetBluetooth(bool on) {
+  if (on && !btRing) {
+    btRing = static_cast<uint32_t *>(heap_caps_calloc(BT_RING_FRAMES, sizeof(uint32_t), MALLOC_CAP_SPIRAM));
+    if (!btRing) return false;
+  }
+  AudioLock held;
+  audioOut->route(on);
+  Serial.printf("[audio] output: %s\n", on ? "Bluetooth" : "speaker");
+  return true;
+}
+
+bool audioBluetooth() {
+  return btRoute;
+}
+
+// The A2DP task asks for len bytes of 44.1 kHz stereo; short of samples,
+// the rest is silence.
+int32_t audioBtRead(uint8_t *buf, int32_t len) {
+  if (!buf || len <= 0) return 0;
+  const uint32_t want = len / 4;
+  uint32_t got = 0;
+  if (btRoute && btRing) {
+    const uint32_t tail = btTail.load(), have = btHead.load() - tail;
+    got = min(want, have);
+    for (uint32_t i = 0; i < got; i++) {
+      memcpy(buf + i * 4, &btRing[(tail + i) % BT_RING_FRAMES], 4);
+    }
+    btTail.store(tail + got);
+    if (got < want && state == PLAYING && trackSamples > BT_RING_FRAMES / 4) btUnderruns = btUnderruns + 1;
+  }
+  memset(buf + got * 4, 0, len - got * 4);
+  return len;
+}
+
+uint32_t audioBtUnderruns() {
+  return btUnderruns;
 }
 
 uint32_t audioRingFrames() {

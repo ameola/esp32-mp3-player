@@ -2,6 +2,7 @@
 
 #include "ArtFetch.h"
 #include "ArtView.h"
+#include "Bluetooth.h"
 #include "AudioPlayer.h"
 #include "CardFile.h"
 #include "Catalog.h"
@@ -39,6 +40,7 @@ enum ListKind : uint8_t {
   L_SETTING_CHOICE, // param: SettingId. Its choices
   L_SEARCH,         // search results: a few of each category
   L_SEARCH_LIST,    // param: SearchCategory. All hits of one category
+  L_BLUETOOTH,      // Settings > Bluetooth: the switch, the headphones, a scan's finds
 };
 
 enum RowKind : uint8_t { R_NONE, R_SONG, R_ARTIST, R_ALBUM, R_ALL_SONGS, R_FOLDER, R_SETTING,
@@ -48,7 +50,8 @@ enum RowKind : uint8_t { R_NONE, R_SONG, R_ARTIST, R_ALBUM, R_ALL_SONGS, R_FOLDE
                          R_CHOICE,    // one choice of a setting (id: its index)
                          R_SECTION,   // search results: a category's heading (id: category)
                          R_MORE,      // search results: "See all" (id: category)
-                         R_SLIDER };  // a setting set by dragging (id: SettingId)
+                         R_SLIDER,    // a setting set by dragging (id: SettingId)
+                         R_BT };      // Settings > Bluetooth (id: BtRow, or BT_FOUND + found index)
 
 struct Level {
   ListKind kind = L_SONGS;
@@ -253,10 +256,11 @@ enum SettingId : uint8_t {
   S_UPDATE, S_VERSION, S_BOARD, S_MEMORY, S_CARD, S_UPTIME,       // System
   SETTING_COUNT
 };
-enum SettingGroup : uint8_t { G_DISPLAY, G_AUDIO, G_WIFI, G_LIBRARY, G_SYSTEM, GROUP_COUNT };
-static const uint8_t kGroupFirst[GROUP_COUNT + 1] = {S_THEME, S_BASS, S_WIFI, S_SONGS, S_UPDATE, SETTING_COUNT};
-static const char *const kGroupNames[GROUP_COUNT] = {"Display", "Audio", "WiFi & downloads", "Library", "System"};
-static const uint16_t kGroupIcons[GROUP_COUNT] = {ICON_PALETTE, ICON_EQUALIZER, ICON_WIFI, ICON_MUSIC_NOTE, ICON_MEMORY};
+enum SettingGroup : uint8_t { G_DISPLAY, G_AUDIO, G_BLUETOOTH, G_WIFI, G_LIBRARY, G_SYSTEM, GROUP_COUNT };
+// (Bluetooth has no settings of these: it's a screen of its own, L_BLUETOOTH.)
+static const uint8_t kGroupFirst[GROUP_COUNT + 1] = {S_THEME, S_BASS, S_WIFI, S_WIFI, S_SONGS, S_UPDATE, SETTING_COUNT};
+static const char *const kGroupNames[GROUP_COUNT] = {"Display", "Audio", "Bluetooth", "WiFi & downloads", "Library", "System"};
+static const uint16_t kGroupIcons[GROUP_COUNT] = {ICON_PALETTE, ICON_EQUALIZER, ICON_BLUETOOTH, ICON_WIFI, ICON_MUSIC_NOTE, ICON_MEMORY};
 
 // Audio settings (NVS "audio"): bass and treble as choice indexes (3 is
 // flat, 2 dB a step), and the volume limit.
@@ -417,6 +421,15 @@ static String groupSummary(uint8_t g) {
     case G_DISPLAY: return String(uiThemeName(uiStyle.theme)) + " \xC2\xB7 " + uiBrightnessName(uiStyle.brightness);
     case G_AUDIO:
       return bassIndex == 3 && trebleIndex == 3 ? String("Flat") : "Bass " + toneName(bassIndex) + " \xC2\xB7 treble " + toneName(trebleIndex);
+    case G_BLUETOOTH:
+      switch (btState()) {
+        case BT_OFF: return "Off";
+        case BT_RESTART: return "On after a restart";
+        case BT_STREAMING: return btPeerName() + " \xC2\xB7 playing";
+        case BT_CONNECTED: case BT_CONNECTING: return btPeerName() + " \xC2\xB7 connecting";
+        case BT_PAUSED: return btPeerName() + " \xC2\xB7 back after a download";
+        default: return btHasPeer() ? btPeerName() + " \xC2\xB7 not connected" : String("On \xC2\xB7 no headphones yet");
+      }
     case G_WIFI: return (wifiSsid.length() ? wifiSsid : String("Not set up")) + " \xC2\xB7 art " + (artFetchEnabled() ? "on" : "off");
     case G_LIBRARY: return formatCount(Catalog::titleCount()) + " songs";
     case G_SYSTEM: return "Version " FIRMWARE_VERSION;
@@ -456,6 +469,82 @@ static bool settingsRow(const Level &l, uint32_t i, Row &row) {
   row.id = i;
   row.line1 = choiceName(l.param, i);
   row.checked = i == choiceCurrent(l.param);
+  return true;
+}
+
+// ---------------------------------------------------------------- Settings > Bluetooth
+// The switch; then, when on, the remembered headphones (tap: connect or
+// disconnect) and "Forget"; "Search for headphones"; what the search found
+// (tap: pair and play there).
+static String plural(uint32_t n, const char *word);
+enum BtRow : uint8_t { BTR_SWITCH, BTR_DEVICE, BTR_FORGET, BTR_SCAN, BT_FOUND };
+static uint32_t btForgetArmedAt = 0;  // "Forget" asks for a second tap
+
+static uint8_t btRowCount(uint8_t *ids) {
+  uint8_t n = 0;
+  ids[n++] = BTR_SWITCH;
+  const BtState st = btState();
+  if (st == BT_OFF || st == BT_RESTART) return n;
+  if (btHasPeer()) {
+    ids[n++] = BTR_DEVICE;
+    ids[n++] = BTR_FORGET;
+  }
+  ids[n++] = BTR_SCAN;
+  return n;
+}
+
+static int32_t btListCount() {
+  uint8_t ids[4];
+  const uint8_t fixed = btRowCount(ids);
+  return fixed + (fixed > 1 ? btFoundCount() : 0);
+}
+
+static bool btListRow(uint32_t i, Row &row) {
+  uint8_t ids[4];
+  const uint8_t fixed = btRowCount(ids);
+  row.kind = R_BT;
+  const BtState st = btState();
+  if (i >= fixed) {
+    const BtDevice *d = btFound(i - fixed);
+    if (!d) return false;
+    row.id = BT_FOUND + (i - fixed);
+    row.icon = ICON_HEADPHONES;
+    row.line1 = d->name[0] ? d->name : "Unnamed device";
+    row.line2 = btPeerName() == row.line1 ? String("Paired") : String("Tap to pair and play here");
+    return true;
+  }
+  row.id = ids[i];
+  switch (row.id) {
+    case BTR_SWITCH:
+      row.icon = st == BT_OFF ? ICON_BLUETOOTH_OFF : ICON_BLUETOOTH;
+      row.line1 = "Bluetooth";
+      row.line2 = st == BT_OFF       ? String("Off \xC2\xB7 music plays through the speaker")
+                  : st == BT_RESTART ? String("On after a restart \xC2\xB7 tap to restart now")
+                                     : String("On \xC2\xB7 tap to turn off");
+      row.checked = st != BT_OFF;
+      break;
+    case BTR_DEVICE:
+      row.icon = ICON_HEADPHONES;
+      row.line1 = btPeerName();
+      row.line2 = st == BT_STREAMING    ? String("Playing here \xC2\xB7 tap to disconnect")
+                  : st == BT_CONNECTED  ? String("Connected, starting...")
+                  : st == BT_CONNECTING ? String("Connecting...")
+                  : st == BT_PAUSED     ? String("Off while a download runs \xC2\xB7 tap to stop it")
+                                        : String("Not connected \xC2\xB7 tap to connect");
+      break;
+    case BTR_FORGET:
+      row.icon = ICON_CLOSE;
+      row.line1 = "Forget " + btPeerName();
+      row.line2 = btForgetArmedAt ? String("Tap again to forget") : String("Pair it again to use it");
+      break;
+    case BTR_SCAN:
+      row.icon = ICON_SEARCH;
+      row.line1 = "Search for headphones";
+      row.line2 = btScanning()      ? String("Searching... put them in pairing mode")
+                  : btFoundCount() ? plural(btFoundCount(), "device") + " found \xC2\xB7 tap to search again"
+                                    : String("Put them in pairing mode, then tap");
+      break;
+  }
   return true;
 }
 
@@ -525,6 +614,7 @@ static int32_t levelCount(const Level &l) {
     case L_SETTINGS:
     case L_SETTINGS_GROUP:
     case L_SETTING_CHOICE: return settingsCount(l);
+    case L_BLUETOOTH: return btListCount();
     case L_SEARCH: return searchPage.size();
     case L_SEARCH_LIST: return l.param < SC_COUNT ? searchIds[l.param].size() : 0;
   }
@@ -681,6 +771,8 @@ static bool levelRow(const Level &l, uint32_t i, Row &row) {
     case L_SETTINGS_GROUP:
     case L_SETTING_CHOICE:
       return settingsRow(l, i, row);
+    case L_BLUETOOTH:
+      return btListRow(i, row);
     case L_SEARCH: {
       if (i >= searchPage.size()) return false;
       const SearchEntry &e = searchPage[i];
@@ -840,6 +932,7 @@ static String libraryStatus;
 static int lastProgressPx = -1;
 static int32_t lastTimeShown = -1;  // elapsed seconds currently on screen
 static uint8_t wifiShown = 0xFF;    // WiFi state in the header (see wifiState())
+static uint8_t btShown = 0xFF;      // Bluetooth state in the header
 static int16_t searchIconX = -1;  // the header's search icon, -1 when not shown
 
 // Centred text with its top near y: size 2 is a title, size 1 small text.
@@ -897,6 +990,11 @@ static int16_t composeStatus() {
   wifiShown = wifi;
   uiDrawIcon(ICONS_14, wifi ? ICON_WIFI : ICON_WIFI_OFF, x - 14, 9, wifi == 2 ? pal.accent : pal.faint);
   x -= 20;
+  btShown = btState();
+  if (btShown >= BT_IDLE) {  // Bluetooth on: lit while the music goes to the headphones
+    uiDrawIcon(ICONS_14, ICON_BLUETOOTH, x - 12, 9, btShown == BT_STREAMING ? pal.accent : pal.faint);
+    x -= 16;
+  }
   if (libraryStatus.length()) {
     String text = libraryStatus;
     text.replace("\n", " ");
@@ -1259,11 +1357,11 @@ static void composeArt(const Row *row, int16_t x, int16_t y, bool atRest, uint16
     if (!icon) {
       icon = person ? ICON_PERSON : row->kind == R_ALBUM ? ICON_ALBUM : row->kind == R_FOLDER ? ICON_FOLDER : ICON_MUSIC_NOTE;
     }
-    const bool accentIcon = row->kind == R_SETTING || row->kind == R_GROUP || icon == ICON_STACK;
+    const bool accentIcon = row->kind == R_SETTING || row->kind == R_GROUP || row->kind == R_BT || icon == ICON_STACK;
     canvas->fillRect(x, y, ART_THUMB, ART_THUMB, pal.surface2);
     uiDrawIcon(ICONS_18, icon, x + (ART_THUMB - 18) / 2, y + (ART_THUMB - 18) / 2, accentIcon ? pal.accent : pal.faint);
   }
-  roundCorners(x, y, ART_THUMB, row->kind == R_SETTING || row->kind == R_GROUP ? (uiStyle.square ? 0 : 6) : radius, bg);
+  roundCorners(x, y, ART_THUMB, row->kind == R_SETTING || row->kind == R_GROUP || row->kind == R_BT ? (uiStyle.square ? 0 : 6) : radius, bg);
 }
 
 // Composes list row `index` (data `row`, or nullptr for an empty row) into the
@@ -1334,7 +1432,7 @@ static void composeRow(int32_t index, const Row *row, int16_t rowTop) {
     return;
   }
   const UiFont &body = uiFontBody(), &small = uiFontSmall();
-  const bool drill = row->kind == R_SETTING ? row->chevron : row->kind != R_SONG && row->kind != R_CHOICE;
+  const bool drill = row->kind == R_SETTING ? row->chevron : row->kind != R_SONG && row->kind != R_CHOICE && row->kind != R_BT;
   const int16_t slotX = 8;
   int16_t textX = slotX + ART_THUMB + 9;
   int16_t right = LIST_W - 6;
@@ -3089,10 +3187,11 @@ static void tapSetting(uint32_t id) {
           ESP.restart();
           return;
         case UPD_AVAILABLE:
-          if (audioState() == PLAYING) audioPause();  // flash writes would stall the decoder
+          if (audioState() == PLAYING) audioPause();  // flash writes would stall the decoder (and Bluetooth steps aside)
           artUpdateInstall();
           break;
         default:  // not checked, up to date, failed: check (again)
+          if (btHeadphonesConnected() && audioState() == PLAYING) audioPause();  // WiFi needs Bluetooth's memory
           artUpdateCheck();
           break;
       }
@@ -3109,6 +3208,41 @@ static void tapSetting(uint32_t id) {
       break;
     default: break;  // information
   }
+}
+
+static void tapBluetooth(uint32_t id) {
+  const BtState st = btState();
+  if (id != BTR_FORGET) btForgetArmedAt = 0;
+  switch (id) {
+    case BTR_SWITCH:
+      if (st == BT_RESTART) {
+        Serial.println("[bt] restarting to turn Bluetooth on");
+        audioStop();
+        delay(100);
+        ESP.restart();
+      }
+      btSetEnabled(st == BT_OFF);
+      break;
+    case BTR_DEVICE:
+      if (st == BT_PAUSED) {
+        artFetchStop();  // its end brings Bluetooth back
+        break;
+      }
+      if (st == BT_STREAMING || st == BT_CONNECTED || st == BT_CONNECTING) btDisconnect();
+      else btConnect();
+      break;
+    case BTR_FORGET:
+      if (btForgetArmedAt && millis() - btForgetArmedAt < 4000) {
+        btForgetArmedAt = 0;
+        btForget();
+      } else {
+        btForgetArmedAt = millis() | 1;
+      }
+      break;
+    case BTR_SCAN: btScan(); break;
+    default: btPair(id - BT_FOUND); break;
+  }
+  drawRows();
 }
 
 // Play all (in order) or Shuffle on an artist or album page.
@@ -3162,7 +3296,11 @@ static void tapRow(int r) {
     case R_ALBUM: pushLevel(L_ALBUM_SONGS, row.id, row.line1); break;
     case R_FOLDER: pushLevel(L_FOLDER, row.id, row.line1); break;
     case R_SETTING: tapSetting(row.id); break;
-    case R_GROUP: pushLevel(L_SETTINGS_GROUP, row.id, kGroupNames[row.id]); break;
+    case R_GROUP:
+      if (row.id == G_BLUETOOTH) pushLevel(L_BLUETOOTH, 0, kGroupNames[row.id]);
+      else pushLevel(L_SETTINGS_GROUP, row.id, kGroupNames[row.id]);
+      break;
+    case R_BT: tapBluetooth(row.id); break;
     case R_CHOICE: pickChoice(l.param, row.id); break;
     case R_ACTIONS: playAll(l, pressX >= 10 + (LIST_W - 2 * 10 - ACTIONS_GAP) / 2 + ACTIONS_GAP / 2); break;
     default: break;
@@ -3737,7 +3875,17 @@ void uiTick() {
         drawMiniProgress(false);
       }
     }
-    if (!nowOpen && wifiState() != wifiShown && !listMoving()) drawHeader();
+    if (!nowOpen && (wifiState() != wifiShown || btState() != btShown) && !listMoving()) drawHeader();
+    if (btForgetArmedAt && millis() - btForgetArmedAt >= 4000) btForgetArmedAt = 0;
+    static String btSeen;
+    if (!nowOpen && !searchOpen && (level().kind == L_BLUETOOTH || level().kind == L_SETTINGS) && !listMoving()) {
+      String now = String(btState()) + btScanning() + btFoundCount() + btPeerName() + (btForgetArmedAt != 0);
+      if (now != btSeen) {
+        btSeen = now;
+        if (levelCount(level()) <= level().top) level().top = 0;
+        drawRows();
+      }
+    }
     static String updateShown;
     const Level &l = level();
     if (!nowOpen && !searchOpen && l.kind == L_SETTINGS_GROUP && l.param == G_SYSTEM && !listMoving()) {

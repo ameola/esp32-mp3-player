@@ -19,6 +19,7 @@
 
 #include "ArtScan.h"
 #include "ArtFetch.h"
+#include "Bluetooth.h"
 #include "CardFile.h"
 #include "AudioPlayer.h"
 #include "Catalog.h"
@@ -347,6 +348,23 @@ static void serviceSerialCommands() {
       artFetchArtistsNow();
     } else if (line == "artfetch") {  // start an album art pass now
       artFetchNow();
+    } else if (line == "bt on" || line == "bt off") {  // the setting (on: after a restart)
+      btSetEnabled(line == "bt on");
+      Serial.println(btStatusLine());
+    } else if (line == "btscan") {  // ~10 s; "btstat" lists what it found
+      btScan();
+    } else if (line.startsWith("btpair ")) {  // "btpair 0": connect to found device 0
+      btPair(line.substring(7).toInt());
+    } else if (line == "btconnect") {
+      btConnect();
+    } else if (line == "btdisc") {
+      btDisconnect();
+    } else if (line == "btforget") {
+      btForget();
+    } else if (line == "updcheck") {  // Settings > System > Software update's check
+      artUpdateCheck();
+    } else if (line == "btstat") {
+      Serial.println(btStatusLine());
     } else if (line == "artstop") {
       artFetchStop();
     } else if (line == "artscan") {
@@ -423,8 +441,17 @@ void setup() {
       uiSetLibraryStatus("");
     }
   });
+  audioSetBeforePlay([] {  // a download has Bluetooth off: stop it and wait for the headphones
+    if (!btPausedForDownload()) return;
+    uiSetLibraryStatus("Bluetooth");
+    artFetchStop();  // its end brings Bluetooth back
+    btWaitForHeadphones(6000);
+    uiSetLibraryStatus("");
+  });
   startLibrary();
   memStep("library open");
+  btBegin();  // headphones, if Bluetooth is on
+  memStep("bluetooth");
   Serial.printf("Ready (library shown %lu ms after display init)\n", millis() - t0);
 }
 
@@ -436,6 +463,7 @@ void loop() {
 
   serviceLibrary();
   serviceSerialCommands();
+  btTick();
 
   if (appState == WIFI_SETUP) {
     const WifiSetupResult r = wifiSetupTick();
