@@ -51,7 +51,8 @@
 #define TOUCH_INVERT_Y false
 
 // Album art downloads: MusicBrainz asks every program to identify itself.
-#define FIRMWARE_VERSION "0.3"
+#define FIRMWARE_VERSION "0.4"
+#define UPDATE_REPO "ameola/esp32-mp3-player"  // Settings > System > Software update: its GitHub releases
 
 #define ART_USER_AGENT "MP3Player-ESP32/0.1 ( https://github.com/ameola )"
 

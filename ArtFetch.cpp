@@ -11,6 +11,7 @@
 #include <mbedtls/platform.h>
 #include <new>
 #include <time.h>
+#include <Update.h>
 
 #include "ArtScan.h"
 #include "ArtView.h"
@@ -60,6 +61,7 @@ enum Outcome { O_SAVED, O_NONE, O_NET_ERROR, O_STOPPED, O_SKIPPED };
 
 bool enabled = false;
 TaskHandle_t task = nullptr;
+TaskHandle_t updTask = nullptr;  // a firmware update (below)
 std::atomic<bool> stopRequested{false};
 std::atomic<uint32_t> progressDone{0}, progressTotal{0};
 uint32_t idleSince = 0;
@@ -1525,7 +1527,7 @@ void fetchTask(void *) {
 }
 
 bool startPass() {
-  if (task || !enabled || !Catalog::isOpen() || libraryIndexing()) return false;
+  if (task || updTask || !enabled || !Catalog::isOpen() || libraryIndexing()) return false;
   String s, p;
   if (!wifiSavedCredentials(s, p)) return false;
   passGen = Catalog::generation();
@@ -1540,7 +1542,165 @@ bool startPass() {
   return xTaskCreatePinnedToCore(fetchTask, "artfetch", TASK_STACK, nullptr, 1, &task, 0) == pdPASS;
 }
 
+// ---------------------------------------------------------------- firmware update
+// From the GitHub releases of UPDATE_REPO: the latest release's tag is its
+// version ("v0.4"), and its first .bin asset the firmware (the sketch's
+// .ino.bin). The check reads the release's JSON (a few KB, kept whole);
+// the install streams the asset into the other app slot (Update checks the
+// image's own SHA-256 at the end) and makes it the one to boot. Both run as
+// a task like a pass, which they stop first.
+std::atomic<uint8_t> updState{UPD_IDLE};
+std::atomic<uint8_t> updPercent{0};
+String updVersion, updUrl, updError;
+uint32_t updSize = 0;
+bool updInstall = false;
+
+// Dotted version numbers, a leading "v" ignored: <0, 0, >0 like strcmp.
+int compareVersions(const String &a, const String &b) {
+  const char *p = a.c_str(), *q = b.c_str();
+  if (*p == 'v' || *p == 'V') p++;
+  if (*q == 'v' || *q == 'V') q++;
+  while (*p || *q) {
+    const long x = strtol(p, const_cast<char **>(&p), 10), y = strtol(q, const_cast<char **>(&q), 10);
+    if (x != y) return x < y ? -1 : 1;
+    while (*p && *p != '.') p++;  // "-beta" and the like: ignored
+    while (*q && *q != '.') q++;
+    if (*p == '.') p++;
+    if (*q == '.') q++;
+  }
+  return 0;
+}
+
+// The string value after "key": at or after `from` (-1 for none).
+int jsonString(const String &json, const char *key, int from, String &out) {
+  const String pat = String("\"") + key + "\":";
+  int i = json.indexOf(pat, from);
+  if (i < 0) return -1;
+  i += pat.length();
+  while (i < (int)json.length() && json[i] == ' ') i++;
+  if (i >= (int)json.length() || json[i] != '"') return -1;
+  const int end = json.indexOf('"', i + 1);
+  if (end < 0) return -1;
+  out = json.substring(i + 1, end);
+  return end;
+}
+
+bool updCheck() {
+  String json;
+  const int status = httpGet("https://api.github.com/repos/" UPDATE_REPO "/releases/latest",
+                             [&](const uint8_t *d, int n) {
+                               if (json.length() + n > 128 * 1024) return false;
+                               json.concat(reinterpret_cast<const char *>(d), n);
+                               return true;
+                             });
+  if (status == 404) {
+    updError = "No releases yet";
+    return false;
+  }
+  if (status != 200) {
+    updError = status ? "GitHub answered " + String(status) : String("Couldn't reach GitHub");
+    return false;
+  }
+  if (jsonString(json, "tag_name", 0, updVersion) < 0) {
+    updError = "Release without a version";
+    return false;
+  }
+  updUrl = "";
+  updSize = 0;
+  const int assets = json.indexOf("\"assets\":");
+  String url;
+  for (int at = assets; at >= 0 && (at = jsonString(json, "browser_download_url", at, url)) >= 0;) {
+    if (url.endsWith(".bin")) {
+      updUrl = url;
+      // An asset's "size" comes before its download URL.
+      const int sz = json.lastIndexOf("\"size\":", at);
+      if (sz > assets) updSize = strtoul(json.c_str() + sz + 7, nullptr, 10);
+      break;
+    }
+  }
+  Serial.printf("[update] latest %s, this %s, asset %s (%lu bytes)\n", updVersion.c_str(), FIRMWARE_VERSION,
+                updUrl.length() ? updUrl.c_str() : "none", updSize);
+  if (compareVersions(updVersion, FIRMWARE_VERSION) <= 0) return true;  // UPD_CURRENT
+  if (updUrl.isEmpty()) {
+    updError = updVersion + " has no .bin file";
+    return false;
+  }
+  return true;
+}
+
+bool updDownload() {
+  if (!Update.begin(updSize ? updSize : UPDATE_SIZE_UNKNOWN)) {
+    updError = String("Can't start: ") + Update.errorString();
+    return false;
+  }
+  uint32_t written = 0;
+  const uint32_t t0 = millis();
+  const int status = httpGet(updUrl, [&](const uint8_t *d, int n) {
+    if (Update.write(const_cast<uint8_t *>(d), n) != static_cast<size_t>(n)) return false;
+    written += n;
+    if (updSize) updPercent = min<uint32_t>(99, static_cast<uint64_t>(written) * 100 / updSize);
+    return true;
+  });
+  if (status != 200 || (updSize && written != updSize)) {
+    updError = Update.hasError() ? String(Update.errorString())
+               : status == -1    ? String("Stopped")
+               : status != 200   ? "Download failed (" + String(status) + ")"
+                                 : String("Download cut short");
+    Update.abort();
+    return false;
+  }
+  if (!Update.end(true)) {
+    updError = String("Not installed: ") + Update.errorString();
+    return false;
+  }
+  updPercent = 100;
+  Serial.printf("[update] %s installed: %lu bytes in %lu ms\n", updVersion.c_str(), written, millis() - t0);
+  return true;
+}
+
+void updateTask(void *) {
+  updError = "";
+  PassResult w = ensureWifi();
+  if (w != P_DONE) {
+    updError = w == P_NO_WIFI ? "Couldn't connect to WiFi" : "Not enough memory";
+    updState = UPD_FAILED;
+  } else if (!updInstall) {
+    updState = !updCheck() ? UPD_FAILED : compareVersions(updVersion, FIRMWARE_VERSION) > 0 ? UPD_AVAILABLE : UPD_CURRENT;
+  } else {
+    updState = updDownload() ? UPD_INSTALLED : UPD_FAILED;
+  }
+  if (updState == UPD_FAILED) Serial.printf("[update] failed: %s\n", updError.c_str());
+  wifiStop();
+  updTask = nullptr;
+  vTaskDelete(nullptr);
+}
+
+bool startUpdateTask(bool install) {
+  if (updTask) return false;
+  String s, p;
+  if (!wifiSavedCredentials(s, p)) {
+    updError = "Set up WiFi first";
+    updState = UPD_FAILED;
+    return false;
+  }
+  artFetchStop();
+  stopRequested = false;
+  updInstall = install;
+  updPercent = 0;
+  updState = install ? UPD_DOWNLOADING : UPD_CHECKING;
+  return xTaskCreatePinnedToCore(updateTask, "update", TASK_STACK, nullptr, 1, &updTask, 0) == pdPASS;
+}
+
 }  // namespace
+
+void artUpdateCheck() { startUpdateTask(false); }
+void artUpdateInstall() {
+  if (updState == UPD_AVAILABLE || (updState == UPD_FAILED && updUrl.length())) startUpdateTask(true);
+}
+UpdateState artUpdateState() { return static_cast<UpdateState>(updState.load()); }
+uint8_t artUpdatePercent() { return updPercent; }
+String artUpdateVersion() { return updVersion; }
+String artUpdateError() { return updError; }
 
 uint32_t artAlbumKey(const char *albumArtist, const char *album) {
   if (!album || !album[0]) return 0;
@@ -1643,6 +1803,7 @@ bool artFetchRunning() {
 }
 
 String artFetchStatus() {
+  if (updTask) return updInstall ? "Update\n" + String(updPercent) + "%" : String("Update");
   if (!task) return "";
   const uint32_t total = progressTotal, done = progressDone, from = picturesFrom;
   if (done < from) return "Lyrics\n" + String(done * 100 / from) + "%";

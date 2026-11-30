@@ -45,3 +45,15 @@ uint32_t artArtistKey(const char *artist);
 String artArtistPhotoPath(const char *artist);
 // Cache path of an album's cover ("" if the name is empty).
 String artCoverPath(const char *albumArtist, const char *album);
+
+// Firmware update from the GitHub releases of UPDATE_REPO (Config.h), over
+// the saved WiFi. Check first; install downloads the newer release into the
+// other app slot (pause the music first: flash writes stall the decoder).
+// UPD_INSTALLED: it boots on the next restart.
+enum UpdateState : uint8_t { UPD_IDLE, UPD_CHECKING, UPD_CURRENT, UPD_AVAILABLE, UPD_DOWNLOADING, UPD_INSTALLED, UPD_FAILED };
+void artUpdateCheck();
+void artUpdateInstall();
+UpdateState artUpdateState();
+uint8_t artUpdatePercent();     // while downloading
+String artUpdateVersion();      // the latest release's tag, once checked
+String artUpdateError();        // UPD_FAILED: why

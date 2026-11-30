@@ -250,11 +250,11 @@ enum SettingId : uint8_t {
   S_BASS, S_TREBLE, S_VOLUME_MAX,                                 // Audio
   S_WIFI, S_ART, S_ART_NOW,                                       // WiFi & downloads
   S_SONGS, S_ARTISTS, S_ALBUMS, S_REBUILD,                        // Library
-  S_VERSION, S_BOARD, S_MEMORY, S_CARD, S_UPTIME,                 // System
+  S_UPDATE, S_VERSION, S_BOARD, S_MEMORY, S_CARD, S_UPTIME,       // System
   SETTING_COUNT
 };
 enum SettingGroup : uint8_t { G_DISPLAY, G_AUDIO, G_WIFI, G_LIBRARY, G_SYSTEM, GROUP_COUNT };
-static const uint8_t kGroupFirst[GROUP_COUNT + 1] = {S_THEME, S_BASS, S_WIFI, S_SONGS, S_VERSION, SETTING_COUNT};
+static const uint8_t kGroupFirst[GROUP_COUNT + 1] = {S_THEME, S_BASS, S_WIFI, S_SONGS, S_UPDATE, SETTING_COUNT};
 static const char *const kGroupNames[GROUP_COUNT] = {"Display", "Audio", "WiFi & downloads", "Library", "System"};
 static const uint16_t kGroupIcons[GROUP_COUNT] = {ICON_PALETTE, ICON_EQUALIZER, ICON_WIFI, ICON_MUSIC_NOTE, ICON_MEMORY};
 
@@ -363,7 +363,7 @@ static const char *settingLabel(uint32_t id) {
     "Bass", "Treble", "Maximum volume",
     "WiFi network", "Art & lyrics downloads", "Download now",
     "Songs", "Artists", "Albums", "Rebuild library",
-    "Version", "Board", "Free memory", "SD card", "Running for"};
+    "Software update", "Version", "Board", "Free memory", "SD card", "Running for"};
   return id < SETTING_COUNT ? labels[id] : "";
 }
 
@@ -373,7 +373,7 @@ static uint16_t settingIcon(uint32_t id) {
     ICON_EQUALIZER, ICON_TUNE, ICON_VOLUME,
     ICON_WIFI, ICON_IMAGE, ICON_DOWNLOAD,
     ICON_MUSIC_NOTE, ICON_PERSON, ICON_ALBUM, ICON_REFRESH,
-    ICON_INFO, ICON_MEMORY, ICON_MEMORY, ICON_FOLDER, ICON_INFO};
+    ICON_DOWNLOAD, ICON_INFO, ICON_MEMORY, ICON_MEMORY, ICON_FOLDER, ICON_INFO};
   return id < SETTING_COUNT ? icons[id] : ICON_INFO;
 }
 
@@ -387,6 +387,16 @@ static String settingValue(uint32_t id) {
     case S_SONGS: return formatCount(Catalog::titleCount());
     case S_ARTISTS: return formatCount(Catalog::artistCount());
     case S_ALBUMS: return formatCount(Catalog::albumIndexCount());
+    case S_UPDATE:
+      switch (artUpdateState()) {
+        case UPD_CHECKING: return "Checking GitHub...";
+        case UPD_CURRENT: return "Up to date \xC2\xB7 tap to check again";
+        case UPD_AVAILABLE: return "Version " + artUpdateVersion() + " \xC2\xB7 tap to install";
+        case UPD_DOWNLOADING: return "Installing " + artUpdateVersion() + ": " + String(artUpdatePercent()) + "%";
+        case UPD_INSTALLED: return "Installed \xC2\xB7 tap to restart";
+        case UPD_FAILED: return artUpdateError() + " \xC2\xB7 tap to retry";
+        default: return "Tap to check for a newer version";
+      }
     case S_VERSION: return FIRMWARE_VERSION;
     case S_BOARD:
       return String(ESP.getChipModel()) + ", " + (ESP.getFlashChipSize() >> 20) + " MB" +
@@ -1370,6 +1380,11 @@ static void composeRow(int32_t index, const Row *row, int16_t rowTop) {
   }
   if (twoLines) {
     uiDrawText(small, uiFitText(small, row->line2, textW).c_str(), textX, base2, pal.dim);
+  }
+  if (row->kind == R_SETTING && row->id == S_UPDATE && artUpdateState() == UPD_DOWNLOADING) {
+    const int16_t w = LIST_W - textX - 12;
+    canvas->fillRect(textX, h - 4, w, 2, pal.line);
+    canvas->fillRect(textX, h - 4, w * artUpdatePercent() / 100, 2, pal.accent);
   }
 }
 
@@ -3063,6 +3078,26 @@ static void tapSetting(uint32_t id) {
       artFetchNow();
       drawRows();
       break;
+    case S_UPDATE:
+      switch (artUpdateState()) {
+        case UPD_CHECKING:
+        case UPD_DOWNLOADING: return;
+        case UPD_INSTALLED:
+          Serial.println("[update] restarting into the new version");
+          audioStop();
+          delay(100);
+          ESP.restart();
+          return;
+        case UPD_AVAILABLE:
+          if (audioState() == PLAYING) audioPause();  // flash writes would stall the decoder
+          artUpdateInstall();
+          break;
+        default:  // not checked, up to date, failed: check (again)
+          artUpdateCheck();
+          break;
+      }
+      drawRows();
+      break;
     case S_REBUILD:
       if (rebuildArmedAt && millis() - rebuildArmedAt < 4000) {
         rebuildArmedAt = 0;
@@ -3703,6 +3738,15 @@ void uiTick() {
       }
     }
     if (!nowOpen && wifiState() != wifiShown && !listMoving()) drawHeader();
+    static String updateShown;
+    const Level &l = level();
+    if (!nowOpen && !searchOpen && l.kind == L_SETTINGS_GROUP && l.param == G_SYSTEM && !listMoving()) {
+      const String now = settingValue(S_UPDATE);
+      if (now != updateShown) {
+        updateShown = now;
+        drawRows();
+      }
+    }
     // The playing song's lyrics just downloaded: load them.
     if (!lyricCount && lyricKind == LYR_NOT_LOOKED && lyricSongId == current.id &&
         artLyricsSaved() != lyricsSavedSeen) {
