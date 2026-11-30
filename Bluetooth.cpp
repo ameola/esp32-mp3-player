@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <esp_a2dp_api.h>
+#include <esp_avrc_api.h>
 #include <esp_bt.h>
 #include <esp_bt_main.h>
 #include <esp_gap_bt_api.h>
@@ -38,6 +39,16 @@ std::atomic<bool> evConnected{false}, evDisconnected{false}, evSrcReady{false}, 
 std::atomic<bool> scanning{false};
 uint8_t connectingTo[6] = {};
 String connectingName;
+
+// Headphone buttons (AVRCP: the player is the target, the headphones the
+// controller). Presses queue here from the stack's task; btTick() hands
+// them to the key handler. (The play state can't be reported back: this
+// Bluedroid's target allows only the volume notification.)
+constexpr int KEY_QUEUE = 8;
+uint8_t keyQueue[KEY_QUEUE];
+std::atomic<uint8_t> keyHead{0}, keyTail{0};
+void (*keyHandler)(BtKey) = nullptr;
+std::atomic<bool> evAvrcConnected{false};
 
 portMUX_TYPE foundLock = portMUX_INITIALIZER_UNLOCKED;
 BtDevice found[BT_MAX_FOUND];
@@ -100,6 +111,71 @@ void onA2d(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *p) {
       break;
     default:
       break;
+  }
+}
+
+void onAvrcCt(esp_avrc_ct_cb_event_t, esp_avrc_ct_cb_param_t *) {}  // needed for the profile; unused
+
+// The keys the player takes. Once the target is up: it starts in the
+// stack's own time.
+std::atomic<int8_t> avrcKeysSet{-1};  // -1 not yet, 0 failed, 1 done; logged in avrcTick()
+void setAvrcKeys() {
+  esp_avrc_psth_bit_mask_t keys = {};
+  for (esp_avrc_pt_cmd_t k : {ESP_AVRC_PT_CMD_PLAY, ESP_AVRC_PT_CMD_PAUSE, ESP_AVRC_PT_CMD_STOP,
+                              ESP_AVRC_PT_CMD_FORWARD, ESP_AVRC_PT_CMD_BACKWARD}) {
+    esp_avrc_psth_bit_mask_operation(ESP_AVRC_BIT_MASK_OP_SET, &keys, k);
+  }
+  avrcKeysSet = esp_avrc_tg_set_psth_cmd_filter(ESP_AVRC_PSTH_FILTER_SUPPORTED_CMD, &keys) == ESP_OK;
+}
+
+void onAvrcTg(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t *p) {
+  switch (event) {
+    case ESP_AVRC_TG_PROF_STATE_EVT:
+      if (p->avrc_tg_init_stat.state == ESP_AVRC_INIT_SUCCESS) setAvrcKeys();
+      break;
+    case ESP_AVRC_TG_CONNECTION_STATE_EVT:
+      if (p->conn_stat.connected) evAvrcConnected = true;
+      break;
+    case ESP_AVRC_TG_PASSTHROUGH_CMD_EVT: {
+      if (p->psth_cmd.key_state != ESP_AVRC_PT_CMD_STATE_PRESSED) break;
+      const uint8_t head = keyHead;
+      if (static_cast<uint8_t>(head - keyTail) >= KEY_QUEUE) break;  // full: drop
+      keyQueue[head % KEY_QUEUE] = p->psth_cmd.key_code;
+      keyHead = head + 1;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+// The headphones' keys to the player.
+void avrcTick() {
+  if (evAvrcConnected.exchange(false)) Serial.println("[bt] remote control connected");
+  const int8_t keysSet = avrcKeysSet.exchange(-1);
+  if (keysSet == 0) Serial.println("[bt] remote control: couldn't set its keys");
+  else if (keysSet == 1) Serial.println("[bt] remote control ready");
+  while (keyTail != keyHead) {
+    const uint8_t code = keyQueue[keyTail % KEY_QUEUE];
+    keyTail = keyTail + 1;
+    BtKey key;
+    switch (code) {
+      // Play and pause both toggle. The headphones can't be told the play
+      // state (and the stream runs on, silent, while paused), so what they
+      // send follows their own guess; a press means "the other one" from
+      // what the player is doing.
+      case ESP_AVRC_PT_CMD_PLAY:
+      case ESP_AVRC_PT_CMD_PAUSE: key = BT_KEY_PLAY_PAUSE; break;
+      case ESP_AVRC_PT_CMD_STOP: key = BT_KEY_STOP; break;
+      case ESP_AVRC_PT_CMD_FORWARD: key = BT_KEY_NEXT; break;
+      case ESP_AVRC_PT_CMD_BACKWARD: key = BT_KEY_PREV; break;
+      default:
+        Serial.printf("[bt] key 0x%02x ignored\n", code);
+        continue;
+    }
+    static const char *const names[] = {"play/pause", "stop", "next", "previous"};
+    Serial.printf("[bt] key: %s\n", names[key]);
+    if (keyHandler) keyHandler(key);
   }
 }
 
@@ -212,6 +288,12 @@ bool startStack() {
   esp_bt_gap_set_security_param(param, &iocap, sizeof(iocap));
   esp_bt_pin_code_t pin = {'0', '0', '0', '0'};
   esp_bt_gap_set_pin(ESP_BT_PIN_TYPE_FIXED, 4, pin);
+  // Remote control before A2DP (the profiles' order the stack expects).
+  esp_avrc_ct_register_callback(onAvrcCt);
+  esp_avrc_tg_register_callback(onAvrcTg);
+  if (esp_avrc_ct_init() != ESP_OK || esp_avrc_tg_init() != ESP_OK) {
+    Serial.println("[bt] remote control (AVRCP) failed to start");
+  }  // its keys are set when it's up (setAvrcKeys)
   esp_a2d_register_callback(onA2d);
   esp_a2d_source_register_data_callback(onData);
   if (esp_a2d_source_init() != ESP_OK) {
@@ -230,6 +312,8 @@ void stopStack() {
   if (!stackUp) return;
   audioSetBluetooth(false);
   esp_a2d_source_deinit();
+  esp_avrc_tg_deinit();
+  esp_avrc_ct_deinit();
   esp_bluedroid_disable();
   esp_bluedroid_deinit();
   esp_bt_controller_disable();
@@ -339,6 +423,7 @@ static void pauseTick() {
 void btTick() {
   pauseTick();
   if (!stackUp) return;
+  avrcTick();
   if (evConnected.exchange(false)) {
     state = BT_CONNECTED;
     memcpy(peer, connectingTo, 6);
@@ -376,6 +461,7 @@ void btTick() {
 }
 
 bool btEnabled() { return enabled; }
+void btSetKeyHandler(void (*fn)(BtKey)) { keyHandler = fn; }
 
 void btSetEnabled(bool on) {
   if (on == enabled) return;

@@ -4,6 +4,7 @@
 
 #include <Arduino.h>
 
+#include "Bluetooth.h"
 #include "Touch.h"
 
 void uiShowMessage(const char *line1, const char *line2);
@@ -31,6 +32,9 @@ void uiSetLibraryStatus(const String &text);
 // The Catalog switched to a new library generation (ids changed): re-find the
 // playing song, reset navigation and redraw.
 void uiLibraryChanged();
+
+// A headphone button (Bluetooth): the same as the player's own buttons.
+void uiBtKey(BtKey key);
 
 // Call every loop: handles end of song, scrolling text and the progress bar.
 void uiTick();

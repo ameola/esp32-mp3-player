@@ -363,6 +363,9 @@ static void serviceSerialCommands() {
     } else if (line == "bt on" || line == "bt off") {  // the setting (on: after a restart)
       btSetEnabled(line == "bt on");
       Serial.println(btStatusLine());
+    } else if (line.startsWith("btkey ")) {  // test: a headphone button (play, stop, next, prev)
+      const String k = line.substring(6);
+      uiBtKey(k == "stop" ? BT_KEY_STOP : k == "next" ? BT_KEY_NEXT : k == "prev" ? BT_KEY_PREV : BT_KEY_PLAY_PAUSE);
     } else if (line == "btscan") {  // ~10 s; "btstat" lists what it found
       btScan();
     } else if (line.startsWith("btpair ")) {  // "btpair 0": connect to found device 0
@@ -462,6 +465,7 @@ void setup() {
   });
   startLibrary();
   memStep("library open");
+  btSetKeyHandler(uiBtKey);  // headphone buttons
   btBegin();  // headphones, if Bluetooth is on
   memStep("bluetooth");
   Serial.printf("Ready (library shown %lu ms after display init)\n", millis() - t0);

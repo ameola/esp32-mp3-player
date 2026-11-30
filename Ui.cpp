@@ -3029,6 +3029,17 @@ static void previousTrack() {
   startPlayback();
 }
 
+void uiBtKey(BtKey key) {
+  switch (key) {
+    case BT_KEY_PLAY_PAUSE: togglePlayPause(); break;
+    case BT_KEY_STOP:
+      if (audioState() == PLAYING) togglePlayPause();  // a pause: the place is kept
+      break;
+    case BT_KEY_NEXT: nextTrack(); break;
+    case BT_KEY_PREV: previousTrack(); break;
+  }
+}
+
 static void handleTrackEnded() {
   Serial.println("Track finished");
   if (repeatMode == REPEAT_ONE && playIndex >= 0) {

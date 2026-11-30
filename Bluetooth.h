@@ -20,6 +20,9 @@ enum BtState : uint8_t {
   BT_PAUSED,      // shut down while a download uses WiFi (its memory); back after
 };
 
+// Headphone buttons (AVRCP passthrough). Volume stays in the headphones.
+enum BtKey : uint8_t { BT_KEY_PLAY_PAUSE, BT_KEY_STOP, BT_KEY_NEXT, BT_KEY_PREV };
+
 struct BtDevice {
   uint8_t addr[6];
   char name[32];
@@ -30,6 +33,7 @@ bool btOnAtBoot();            // the saved setting (usable before btBegin)
 void btBegin();               // in setup(), after audioInit()
 void btTick();                // from loop()
 bool btEnabled();             // the setting
+void btSetKeyHandler(void (*fn)(BtKey));  // called from btTick() (the loop)
 void btSetEnabled(bool on);   // saved; on after an off boot needs a restart (BT_RESTART)
 BtState btState();
 String btPeerName();          // the remembered device, "" for none
