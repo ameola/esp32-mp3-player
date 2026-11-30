@@ -36,5 +36,8 @@ void uiLibraryChanged();
 // A headphone button (Bluetooth): the same as the player's own buttons.
 void uiBtKey(BtKey key);
 
+// Serial tests: "sleep <choice 0-6>", "fav" (the playing song's heart).
+void uiTestCommand(const String &line);
+
 // Call every loop: handles end of song, scrolling text and the progress bar.
 void uiTick();

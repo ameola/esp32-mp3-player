@@ -24,6 +24,8 @@
 #include <esp_heap_caps.h>
 #include "ThumbStore.h"
 #include "PsramBuf.h"
+#include "ReplayGain.h"
+#include "SongStats.h"
 
 // ================================================================ Navigation model
 // Each tab has its own stack of levels; switching tabs returns to where you
@@ -42,6 +44,9 @@ enum ListKind : uint8_t {
   L_SEARCH,         // search results: a few of each category
   L_SEARCH_LIST,    // param: SearchCategory. All hits of one category
   L_BLUETOOTH,      // Settings > Bluetooth: the switch, the headphones, a scan's finds
+  L_FAVORITES,      // songs hearted in Now Playing, by title
+  L_RECENT,         // songs played lately, newest first
+  L_MOST_PLAYED,    // songs played most, most first
 };
 
 enum RowKind : uint8_t { R_NONE, R_SONG, R_ARTIST, R_ALBUM, R_ALL_SONGS, R_FOLDER, R_SETTING,
@@ -52,7 +57,8 @@ enum RowKind : uint8_t { R_NONE, R_SONG, R_ARTIST, R_ALBUM, R_ALL_SONGS, R_FOLDE
                          R_SECTION,   // search results: a category's heading (id: category)
                          R_MORE,      // search results: "See all" (id: category)
                          R_SLIDER,    // a setting set by dragging (id: SettingId)
-                         R_BT };      // Settings > Bluetooth (id: BtRow, or BT_FOUND + found index)
+                         R_BT,        // Settings > Bluetooth (id: BtRow, or BT_FOUND + found index)
+                         R_LIST };    // the Songs tab's first rows: favourites, recent, most played (id: 0..2)
 
 struct Level {
   ListKind kind = L_SONGS;
@@ -121,6 +127,8 @@ enum CtxKind : uint8_t {
   CTX_SONG_IDS,    // consecutive song ids (a folder's songs)
   CTX_NONE_IDX,    // positions in none.idx (the Albums tab's "none")
   CTX_SEARCH,      // song hits of the last search
+  CTX_VIEW,        // the favourites / recent / most played list on screen (listIds)
+  CTX_PLAYLIST,    // a copy of one, taken when it started playing (playListIds)
 };
 
 struct PlayContext {
@@ -132,6 +140,7 @@ struct PlayContext {
 static PlayContext playCtx;
 static int32_t playIndex = -1;  // index of the playing song in playCtx
 static Track current;           // the playing song
+static uint32_t currentKey = 0; // its SongStats key (favourite, plays, loudness)
 static String currentPath;
 
 // The last search's results by category, and the results page: each
@@ -146,6 +155,13 @@ struct SearchEntry {
 static std::vector<SearchEntry> searchPage;
 static String searchShown;  // the query the results are for
 
+// Favourites, Recently played, Most played: song ids for the list on screen
+// (rebuilt when the stats change), and a copy for the one playing (the
+// order of "Recently played" changes as it plays).
+using IdList = std::vector<uint32_t, PsramAllocator<uint32_t>>;
+static IdList listIds, playListIds;
+static SongStats::KeyList listKeys;  // listIds' stats keys (play counts)
+
 static bool ctxSong(const PlayContext &c, uint32_t i, uint32_t &id) {
   if (i >= c.count) {
     return false;
@@ -159,6 +175,13 @@ static bool ctxSong(const PlayContext &c, uint32_t i, uint32_t &id) {
       if (c.start + i >= searchIds[SC_SONGS].size()) return false;
       id = searchIds[SC_SONGS][c.start + i];
       return true;
+    case CTX_VIEW:
+    case CTX_PLAYLIST: {
+      const IdList &ids = c.kind == CTX_VIEW ? listIds : playListIds;
+      if (c.start + i >= ids.size()) return false;
+      id = ids[c.start + i];
+      return true;
+    }
     default: return false;
   }
 }
@@ -251,7 +274,7 @@ static bool isPlaying(uint32_t songId) {
 // action runs on a tap, and an information row shows a value.
 enum SettingId : uint8_t {
   S_THEME, S_DENSITY, S_TEXT, S_CORNERS, S_BRIGHTNESS, S_SLEEP, S_LYRICS,  // Display
-  S_BASS, S_TREBLE, S_VOLUME_MAX,                                 // Audio
+  S_BASS, S_TREBLE, S_VOLUME_MAX, S_LEVELLING, S_SLEEP_TIMER,     // Audio
   S_WIFI, S_ART, S_ART_NOW,                                       // WiFi & downloads
   S_SONGS, S_ARTISTS, S_ALBUMS, S_REBUILD,                        // Library
   S_UPDATE, S_VERSION, S_BOARD, S_MEMORY, S_CARD, S_UPTIME,       // System
@@ -267,6 +290,7 @@ static const uint16_t kGroupIcons[GROUP_COUNT] = {ICON_PALETTE, ICON_EQUALIZER, 
 // flat, 2 dB a step), and the volume limit.
 #define TONE_STEPS 7
 static uint8_t bassIndex = 3, trebleIndex = 3, volumeMaxIndex = 0;
+static bool levellingOn = true;  // volume levelling (NVS "audio" "level")
 static const uint8_t kVolumeMax[] = {100, 75, 50};
 static int8_t toneDb(uint8_t index) { return (static_cast<int>(index) - 3) * 2; }
 static String toneName(uint8_t index) {
@@ -283,6 +307,7 @@ static void loadAudioSettings() {
     bassIndex = min<uint8_t>(p.getUChar("bass", 3), TONE_STEPS - 1);
     trebleIndex = min<uint8_t>(p.getUChar("treble", 3), TONE_STEPS - 1);
     volumeMaxIndex = min<uint8_t>(p.getUChar("volMax", 0), 2);
+    levellingOn = p.getBool("level", true);
     p.end();
   }
   applyAudioSettings();
@@ -302,9 +327,19 @@ static void saveAudioSettings() {
     p.putUChar("bass", bassIndex);
     p.putUChar("treble", trebleIndex);
     p.putUChar("volMax", volumeMaxIndex);
+    p.putBool("level", levellingOn);
     p.end();
   }
 }
+
+// Sleep timer (Settings > Audio; not kept over a restart): pauses after a
+// time, fading out over its last seconds, or at the end of the song.
+#define SLEEP_CHOICES 7
+#define SLEEP_END_OF_SONG 6
+#define SLEEP_FADE_MS 12000
+static const uint8_t kSleepMinutes[SLEEP_CHOICES] = {0, 15, 30, 45, 60, 90, 0};
+static uint8_t sleepChoice = 0;
+static uint32_t sleepAt = 0;  // millis() it pauses at (timed choices)
 
 static uint32_t rebuildArmedAt = 0;  // first tap on "Rebuild library"; a second within 4 s starts it
 static bool rebuildRequested = false;
@@ -325,6 +360,8 @@ static uint8_t choiceCount(uint32_t id) {
     case S_SLEEP: return 5;
     case S_BASS: case S_TREBLE: return TONE_STEPS;
     case S_VOLUME_MAX: return 3;
+    case S_LEVELLING: return 2;
+    case S_SLEEP_TIMER: return SLEEP_CHOICES;
     default: return 0;
   }
 }
@@ -341,6 +378,10 @@ static String choiceName(uint32_t id, uint8_t i) {
     case S_LYRICS: return i ? "Swipe the cover to show" : "Off";
     case S_BASS: case S_TREBLE: return toneName(i);
     case S_VOLUME_MAX: return i ? String(kVolumeMax[i]) + "%" : String("Full");
+    case S_LEVELLING: return i ? "On: songs play equally loud" : "Off";
+    case S_SLEEP_TIMER:
+      return i == 0 ? String("Off") : i == SLEEP_END_OF_SONG ? String("At the end of the song")
+                                                             : String(kSleepMinutes[i]) + " minutes";
     default: return "";
   }
 }
@@ -358,6 +399,8 @@ static uint8_t choiceCurrent(uint32_t id) {
     case S_BASS: return bassIndex;
     case S_TREBLE: return trebleIndex;
     case S_VOLUME_MAX: return volumeMaxIndex;
+    case S_LEVELLING: return levellingOn;
+    case S_SLEEP_TIMER: return sleepChoice;
     default: return 0;
   }
 }
@@ -365,7 +408,7 @@ static uint8_t choiceCurrent(uint32_t id) {
 static const char *settingLabel(uint32_t id) {
   static const char *const labels[SETTING_COUNT] = {
     "Theme", "Density", "Text size", "Corners", "Brightness", "Screen off after", "Lyrics",
-    "Bass", "Treble", "Maximum volume",
+    "Bass", "Treble", "Maximum volume", "Volume levelling", "Sleep timer",
     "WiFi network", "Art & lyrics downloads", "Download now",
     "Songs", "Artists", "Albums", "Rebuild library",
     "Software update", "Version", "Board", "Free memory", "SD card", "Running for"};
@@ -375,7 +418,7 @@ static const char *settingLabel(uint32_t id) {
 static uint16_t settingIcon(uint32_t id) {
   static const uint16_t icons[SETTING_COUNT] = {
     ICON_PALETTE, ICON_DENSITY, ICON_TEXT_SIZE, ICON_CORNER, ICON_BRIGHTNESS, ICON_BEDTIME, ICON_LYRICS,
-    ICON_EQUALIZER, ICON_TUNE, ICON_VOLUME,
+    ICON_EQUALIZER, ICON_TUNE, ICON_VOLUME, ICON_GRAPHIC_EQ, ICON_TIMER,
     ICON_WIFI, ICON_IMAGE, ICON_DOWNLOAD,
     ICON_MUSIC_NOTE, ICON_PERSON, ICON_ALBUM, ICON_REFRESH,
     ICON_DOWNLOAD, ICON_INFO, ICON_MEMORY, ICON_MEMORY, ICON_FOLDER, ICON_INFO};
@@ -384,6 +427,14 @@ static uint16_t settingIcon(uint32_t id) {
 
 static String formatTime(uint32_t ms);
 static String settingValue(uint32_t id) {
+  if (id == S_SLEEP_TIMER && sleepAt) {
+    const uint32_t left = (sleepAt - millis()) / 60000 + 1;
+    return "Pausing in " + String(left) + " min \xC2\xB7 tap to change";
+  }
+  if (id == S_SLEEP_TIMER && sleepChoice == SLEEP_END_OF_SONG) return "Pausing at the end of this song";
+  if (id == S_LEVELLING && levellingOn) {
+    return "On \xC2\xB7 " + formatCount(SongStats::measuredCount()) + " songs measured so far";
+  }
   if (choiceCount(id)) return choiceName(id, choiceCurrent(id));
   switch (id) {
     case S_WIFI: return wifiSsid.length() ? wifiSsid : String("Not set up");
@@ -520,7 +571,7 @@ static bool btListRow(uint32_t i, Row &row) {
       row.icon = st == BT_OFF ? ICON_BLUETOOTH_OFF : ICON_BLUETOOTH;
       row.line1 = "Bluetooth";
       row.line2 = st == BT_OFF       ? String("Off \xC2\xB7 music plays through the speaker")
-                  : st == BT_RESTART ? String("On after a restart \xC2\xB7 tap to restart now")
+                  : st == BT_RESTART ? String("Tap to restart and turn it on")
                                      : String("On \xC2\xB7 tap to turn off");
       row.checked = st != BT_OFF;
       break;
@@ -555,6 +606,177 @@ static uint32_t settingsCount(const Level &l) {
   return choiceCount(l.param);
 }
 
+// ---------------------------------------------------------------- Favourites, recent, most played
+// The stats know songs by artist and title (they outlive rebuilds); the
+// lists need ids. An index of every listed song's key, by key, made the
+// first time a list opens in each library generation.
+#define SONGS_LIST_ROWS 3  // the Songs tab starts with a row for each list
+#define LIST_LIMIT 200     // Recently / Most played show this many
+
+struct KeyPos {
+  uint32_t key;
+  uint32_t pos;  // in title order
+};
+static std::vector<KeyPos, PsramAllocator<KeyPos>> keyIndex;
+static uint32_t keyIndexGen = LIB_NONE;  // the generation keyIndex is complete for
+
+// Made a few songs at a time while the player is idle (~3.5 s in all for
+// 8,000 songs: songs.dat is read through, 2 MB), then kept on the card for
+// the generation, so it loads in a moment after a restart.
+#define KEYS_PATH LIB_DIR "/keys.dat"
+#define KEYS_MAGIC 0x3159454Bu  // "KEY1"
+#define KEYS_PER_STEP 128
+static std::vector<uint32_t, PsramAllocator<uint32_t>> keyPosOf;  // while building: song id -> title pos
+static uint32_t keyNextId = 0, keyBuildGen = LIB_NONE, keyBuildMs = 0;
+
+static bool loadKeyIndex() {
+  FIL *f = cardNewFil();
+  bool ok = false;
+  if (f && f_open(f, cardPath(KEYS_PATH).c_str(), FA_READ) == FR_OK) {
+    uint32_t h[3];
+    UINT got = 0;
+    if (f_read(f, h, sizeof(h), &got) == FR_OK && got == sizeof(h) && h[0] == KEYS_MAGIC &&
+        h[1] == Catalog::generation() && h[2] <= Catalog::titleCount()) {
+      keyIndex.resize(h[2]);
+      ok = f_read(f, keyIndex.data(), h[2] * sizeof(KeyPos), &got) == FR_OK && got == h[2] * sizeof(KeyPos);
+    }
+    f_close(f);
+  }
+  cardDeleteFil(f);
+  if (!ok) keyIndex.clear();
+  return ok;
+}
+
+static void saveKeyIndex() {
+  FIL *f = cardNewFil();
+  if (f && f_open(f, cardPath(KEYS_PATH).c_str(), FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
+    const uint32_t h[3] = {KEYS_MAGIC, Catalog::generation(), static_cast<uint32_t>(keyIndex.size())};
+    UINT w = 0;
+    bool ok = cardWrite(f, h, sizeof(h), &w) == FR_OK;
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(keyIndex.data());
+    const uint32_t bytes = keyIndex.size() * sizeof(KeyPos);
+    for (uint32_t at = 0; ok && at < bytes; at += 512) ok = cardWrite(f, p + at, min<uint32_t>(512, bytes - at), &w) == FR_OK;
+    if (f_close(f) != FR_OK || !ok) Serial.println("[stats] song keys not saved");
+  }
+  cardDeleteFil(f);
+}
+
+// One step of the index; true once it's complete for the open generation.
+static bool keyIndexStep() {
+  const uint32_t gen = Catalog::generation();
+  if (gen == LIB_NONE) return true;
+  if (keyIndexGen == gen) return true;
+  const uint32_t t0 = millis();
+  if (keyBuildGen != gen) {  // start: the saved one, else from the first song
+    keyBuildGen = gen;
+    keyBuildMs = 0;
+    if (loadKeyIndex()) {
+      keyIndexGen = gen;
+      Serial.printf("[stats] song keys loaded in %lu ms\n", millis() - t0);
+      return true;
+    }
+    keyPosOf.assign(Catalog::songCount(), UINT32_MAX);
+    for (uint32_t pos = 0; pos < Catalog::titleCount(); pos++) {
+      uint32_t id;
+      if (Catalog::titleSong(pos, id) && id < keyPosOf.size()) keyPosOf[id] = pos;
+    }
+    keyIndex.clear();
+    keyIndex.reserve(Catalog::titleCount());
+    keyNextId = 0;
+  }
+  Catalog::setSongReadAhead(32768);  // songs.dat in id order
+  for (uint32_t n = 0; n < KEYS_PER_STEP && keyNextId < keyPosOf.size(); n++, keyNextId++) {
+    Track t;
+    if (keyPosOf[keyNextId] != UINT32_MAX && Catalog::song(keyNextId, t)) {
+      keyIndex.push_back({SongStats::key(t.artist, t.title), keyPosOf[keyNextId]});
+    }
+  }
+  Catalog::setSongReadAhead(0);  // the lists read single songs
+  keyBuildMs += millis() - t0;
+  if (keyNextId < keyPosOf.size()) return false;
+  std::sort(keyIndex.begin(), keyIndex.end(), [](const KeyPos &a, const KeyPos &b) { return a.key < b.key; });
+  decltype(keyPosOf)().swap(keyPosOf);
+  saveKeyIndex();
+  keyIndexGen = gen;
+  Serial.printf("[stats] song keys indexed in %lu ms of steps (saved in %lu ms)\n", keyBuildMs, millis() - t0);
+  return true;
+}
+
+static void buildKeyIndex() {
+  while (!keyIndexStep()) {
+  }
+}
+
+static bool titlePosForKey(uint32_t key, uint32_t &pos) {
+  const auto it = std::lower_bound(keyIndex.begin(), keyIndex.end(), key,
+                                   [](const KeyPos &a, uint32_t k) { return a.key < k; });
+  if (it == keyIndex.end() || it->key != key) return false;
+  pos = it->pos;
+  return true;
+}
+
+static bool isStatsList(ListKind k) { return k == L_FAVORITES || k == L_RECENT || k == L_MOST_PLAYED; }
+
+// listIds for a list (cached until the stats or the library change).
+static void refreshListIds(ListKind kind) {
+  static ListKind builtKind = L_SONGS;
+  static uint32_t builtVersion = UINT32_MAX, builtGen = LIB_NONE;
+  if (kind == builtKind && builtVersion == SongStats::version() && builtGen == Catalog::generation()) return;
+  builtKind = kind;
+  builtVersion = SongStats::version();
+  builtGen = Catalog::generation();
+  buildKeyIndex();
+  SongStats::KeyList keys;
+  if (kind == L_FAVORITES) SongStats::favorites(keys);
+  else if (kind == L_RECENT) SongStats::recent(keys, LIST_LIMIT);
+  else SongStats::mostPlayed(keys, LIST_LIMIT);
+  std::vector<KeyPos, PsramAllocator<KeyPos>> found;  // songs no longer on the card are left out
+  for (uint32_t k : keys) {
+    uint32_t pos;
+    if (titlePosForKey(k, pos)) found.push_back({k, pos});
+  }
+  if (kind == L_FAVORITES) {  // by title
+    std::sort(found.begin(), found.end(), [](const KeyPos &a, const KeyPos &b) { return a.pos < b.pos; });
+  }
+  listIds.clear();
+  listKeys.clear();
+  for (const KeyPos &kp : found) {
+    uint32_t id;
+    if (!Catalog::titleSong(kp.pos, id)) continue;
+    listIds.push_back(id);
+    listKeys.push_back(kp.key);
+  }
+}
+
+// A play context from a list on screen: its own copy, so the list can
+// change while it plays.
+static PlayContext playableContext(PlayContext c) {
+  if (c.kind == CTX_VIEW) {
+    playListIds = listIds;
+    c.kind = CTX_PLAYLIST;
+  }
+  return c;
+}
+
+static bool statsListRow(uint32_t i, Row &row) {
+  static const char *const names[SONGS_LIST_ROWS] = {"Favourites", "Recently played", "Most played"};
+  static const uint16_t icons[SONGS_LIST_ROWS] = {ICON_FAVORITE, ICON_HISTORY, ICON_TRENDING};
+  if (i >= SONGS_LIST_ROWS) return false;
+  row.kind = R_LIST;
+  row.id = i;
+  row.icon = icons[i];
+  row.line1 = names[i];
+  row.chevron = true;
+  if (i == 0) {
+    const uint32_t n = SongStats::favoriteCount();
+    row.line2 = n ? formatCount(n) + (n == 1 ? " song" : " songs") : String("Tap the heart in Now Playing");
+  } else {
+    const uint32_t n = min<uint32_t>(SongStats::playedCount(), LIST_LIMIT);
+    row.line2 = n ? formatCount(n) + (n == 1 ? " song" : " songs") : String("Nothing played yet");
+  }
+  return true;
+}
+
 // ---------------------------------------------------------------- Level contents
 static PlayContext levelContext(const Level &l) {
   PlayContext c;
@@ -580,6 +802,12 @@ static PlayContext levelContext(const Level &l) {
     case L_SEARCH_LIST:  // songs play through all the song hits
       c = {CTX_SEARCH, 0, static_cast<uint32_t>(searchIds[SC_SONGS].size())};
       break;
+    case L_FAVORITES:
+    case L_RECENT:
+    case L_MOST_PLAYED:
+      refreshListIds(l.kind);
+      c = {CTX_VIEW, 0, static_cast<uint32_t>(listIds.size())};
+      break;
     default:
       break;
   }
@@ -597,6 +825,7 @@ static bool hasHero(const Level &l) {
 static uint32_t songRowOffset(const Level &l) {
   FolderRecord f;
   if (l.kind == L_ALBUM_SONGS) return HERO_ROWS;
+  if (l.kind == L_SONGS) return SONGS_LIST_ROWS;
   return (l.kind == L_FOLDER && Catalog::folder(l.param, f)) ? f.childCount : 0;
 }
 
@@ -605,7 +834,7 @@ static int32_t levelCount(const Level &l) {
   AlbumRecord al;
   FolderRecord f;
   switch (l.kind) {
-    case L_SONGS: return Catalog::titleCount();
+    case L_SONGS: return SONGS_LIST_ROWS + Catalog::titleCount();
     case L_ARTISTS: return Catalog::artistCount();
     case L_ARTIST_ALBUMS: return Catalog::artist(l.param, a) ? HERO_ROWS + a.albumCount + 1 : 0;
     case L_ARTIST_SONGS: return Catalog::artist(l.param, a) ? a.songCount : 0;
@@ -618,9 +847,15 @@ static int32_t levelCount(const Level &l) {
     case L_BLUETOOTH: return btListCount();
     case L_SEARCH: return searchPage.size();
     case L_SEARCH_LIST: return l.param < SC_COUNT ? searchIds[l.param].size() : 0;
+    case L_FAVORITES:
+    case L_RECENT:
+    case L_MOST_PLAYED: return levelContext(l).count;
   }
   return 0;
 }
+
+// Rows above a jump table's first entry (the Songs tab's list rows).
+static uint32_t jumpOffset(const Level &l) { return l.kind == L_SONGS ? SONGS_LIST_ROWS : 0; }
 
 // Rows on screen: a grid's rows hold GRID_COLS entries.
 static int32_t listRowCount(const Level &l) {
@@ -803,6 +1038,13 @@ static bool levelRow(const Level &l, uint32_t i, Row &row) {
       if (hasHero(l) && i < HERO_ROWS) {
         row.kind = i < 2 ? R_HERO : R_ACTIONS;
         row.id = i;
+        return true;
+      }
+      if (l.kind == L_SONGS && i < SONGS_LIST_ROWS) return statsListRow(i, row);
+      if (l.kind == L_MOST_PLAYED) {
+        if (!ctxSong(levelContext(l), i, songId) || !songRow(songId, false, row)) return false;
+        const uint16_t n = i < listKeys.size() ? SongStats::plays(listKeys[i]) : 0;
+        row.line2 += " \xC2\xB7 " + plural(n, "play");
         return true;
       }
       const bool tracks = l.kind == L_ALBUM_SONGS && Catalog::album(l.param, al) &&
@@ -1699,9 +1941,10 @@ static void drawRow(int r) {
 static int stripLetter(const Level &l, const JumpTable *j) {
   int current = -1;
   if (j) {
-    const uint32_t first = isGrid(l) ? l.top * GRID_COLS : l.top;  // the first entry on screen
+    const int32_t first = isGrid(l) ? l.top * GRID_COLS : l.top - static_cast<int32_t>(jumpOffset(l));  // first entry on screen
+    if (first < 0) return -1;  // the list rows above the songs
     for (int b = 0; b < 27; b++) {
-      if (first >= j->start[b] && first < j->start[b + 1]) {
+      if (static_cast<uint32_t>(first) >= j->start[b] && static_cast<uint32_t>(first) < j->start[b + 1]) {
         current = b;
       }
     }
@@ -2799,6 +3042,26 @@ static bool takeLyricHint() {
   return true;
 }
 
+// The heart (top right): the playing song is a favourite.
+#define NP_HEART_X (SCREEN_W - 30)
+// Composed at canvas x `at`: NP_HEART_X within the whole header, 0 when it's
+// sent alone (lcdBlit sends the canvas's top-left corner).
+static void composeNowHeart(int16_t at) {
+  canvas->fillRect(at, 0, 30, NP_HEADER_H, pal.bg);
+  const bool fav = playIndex >= 0 && SongStats::isFavorite(currentKey);
+  uiDrawIcon(ICONS_24, ICON_FAVORITE, at, 3, fav ? pal.accent : pal.faint);
+}
+
+static void toggleFavorite() {
+  if (playIndex < 0 || !currentKey) return;
+  const bool on = !SongStats::isFavorite(currentKey);
+  SongStats::setFavorite(currentKey, on);
+  Serial.printf("[stats] %s %s\n", on ? "favourite:" : "not a favourite:", current.title.c_str());
+  NowDraw unmute;
+  composeNowHeart(0);
+  lcdBlit(NP_HEART_X, 0, 30, NP_HEADER_H);
+}
+
 static void drawNow() {
   NowDraw unmute;
   nowSongId = current.id;
@@ -2826,8 +3089,10 @@ static void drawNow() {
     drawCentered(FONT_LABEL, "Swipe the cover for lyrics", SCREEN_W / 2, 19, pal.accent);
   } else {
     drawCentered(FONT_TAB, "Playing from", SCREEN_W / 2, 12, pal.dim);
-    drawCentered(FONT_LABEL, uiFitText(FONT_LABEL, playFromTitle, SCREEN_W - 96), SCREEN_W / 2, 25, pal.text);
+    drawCentered(FONT_LABEL, uiFitText(FONT_LABEL, playFromTitle, SCREEN_W - 112), SCREEN_W / 2, 25, pal.text);
   }
+  if (sleepChoice) uiDrawIcon(ICONS_14, ICON_TIMER, 34, 8, pal.accent);  // the sleep timer is set
+  composeNowHeart(NP_HEART_X);
   lcdBlit(0, 0, SCREEN_W, NP_HEADER_H);
   if (nowLyrics) {
     titleMarquee.active = false;
@@ -2917,8 +3182,97 @@ static void flashStatus(const char *text) {
 }
 static bool stepForward(bool wrap);
 
+// ---------------------------------------------------------------- Plays and loudness
+// A play counts once 30 s of the song have played (half of a shorter one).
+// Volume levelling learns a song's loudness while it plays (saved once 30 s
+// are measured, and again when it ends or another starts) and plays every
+// song at LEVEL_TARGET: what it measured, else its ReplayGain tags, else the
+// library's typical loudness. Boosts stop short of the song's peak.
+#define LEVEL_TARGET -12.0f  // LUFS: about what loud modern masters lose 2-4 dB to
+#define LEVEL_MIN_DB -12.0f
+#define LEVEL_MAX_DB 9.0f
+#define LEVEL_MEASURE_S 30
+static bool playCounted = false, loudSaved = false;
+
+static void saveLoudness() {
+  float lufs, peak;
+  uint32_t seconds;
+  if (playIndex >= 0 && currentKey && audioLoudness(lufs, peak, seconds) && seconds >= LEVEL_MEASURE_S) {
+    SongStats::setLoudness(currentKey, lufs, peak);
+    loudSaved = true;
+  }
+}
+
+static void applyLevelling() {
+  float gainDb = 0;
+  const char *from = "off";
+  if (levellingOn && playIndex >= 0) {
+    float lufs = LEVEL_TARGET, peak = 0;
+    ReplayGain rg;
+    if (SongStats::loudness(currentKey, lufs, peak)) {
+      from = "measured";
+    } else if (readReplayGain(currentPath, current.startCluster, current.fileSize, current.audioStart, rg) &&
+               rg.hasTrack) {
+      lufs = -18.0f - rg.trackDb;  // ReplayGain's reference is about -18 LUFS
+      peak = rg.trackPeak;
+      from = "tags";
+    } else if (SongStats::medianLoudness(lufs)) {
+      from = "typical";
+    } else {
+      from = "none yet";
+    }
+    gainDb = constrain(LEVEL_TARGET - lufs, LEVEL_MIN_DB, LEVEL_MAX_DB);
+    if (peak > 0) gainDb = min(gainDb, -20.0f * log10f(peak) - 0.3f);  // no clipping from a boost
+  }
+  audioSetTrackGain(powf(10.0f, gainDb / 20.0f));
+  if (levellingOn) Serial.printf("[level] %+.1f dB (%s)\n", gainDb, from);
+}
+
+// Every half second: count the play, save a first measurement.
+static void playsTick() {
+  if (playIndex < 0 || audioState() != PLAYING) return;
+  if (!playCounted) {
+    const uint32_t need = current.durationMs ? min<uint32_t>(30000, current.durationMs / 2) : 30000;
+    if (elapsedMs() >= need) {
+      playCounted = true;
+      SongStats::notePlayed(currentKey);
+    }
+  }
+  if (!loudSaved) saveLoudness();
+}
+
+// Sleep timer: the fade over its last seconds, then a pause.
+static void flashStatus(const char *text);
+static void refreshPlaying();
+static void setSleepTimer(uint8_t choice) {
+  sleepChoice = choice;
+  sleepAt = choice > 0 && choice < SLEEP_END_OF_SONG ? (millis() + kSleepMinutes[choice] * 60000UL) | 1 : 0;
+  audioSetFade(1.0f);
+  Serial.printf("[sleep] %s\n", choiceName(S_SLEEP_TIMER, choice).c_str());
+}
+
+static void sleepTick() {
+  if (!sleepAt) return;
+  static float fade = 1.0f;
+  const int32_t left = static_cast<int32_t>(sleepAt - millis());
+  if (left <= 0) {
+    if (audioState() == PLAYING) audioPause();
+    setSleepTimer(0);
+    fade = 1.0f;
+    refreshPlaying();
+    flashStatus("Sleep\npaused");
+    return;
+  }
+  const float want = left < SLEEP_FADE_MS ? static_cast<float>(left) / SLEEP_FADE_MS : 1.0f;
+  if (fabsf(want - fade) > 0.01f || (want == 1.0f && fade != 1.0f)) {
+    fade = want;
+    audioSetFade(fade * fade);  // squared: sounds even
+  }
+}
+
 static void startPlayback() {
   uint32_t id;
+  saveLoudness();  // the song that was playing
   if (!ctxSong(playCtx, playIndex, id) || !Catalog::song(id, current)) {
     playIndex = -1;
     refreshPlaying();
@@ -2926,6 +3280,10 @@ static void startPlayback() {
   }
   audioStop();
   currentPath = Catalog::songPath(id);
+  currentKey = SongStats::key(current.artist, current.title);
+  playCounted = loudSaved = false;
+  audioLoudnessReset();
+  applyLevelling();
   Serial.println("Playing " + currentPath);
   static uint32_t refusedInARow = 0;
   if (!audioPlay(currentPath.c_str(), current.audioStart, current.startCluster, current.fileSize)) {
@@ -2946,7 +3304,7 @@ static void startPlayback() {
 }
 
 static void playFromLevel(const Level &l, uint32_t songIndex) {
-  playCtx = levelContext(l);
+  playCtx = playableContext(levelContext(l));
   playFromTitle = l.title;
   playIndex = songIndex;
   reshuffle(songIndex, playCtx.count);
@@ -3029,6 +3387,15 @@ static void previousTrack() {
   startPlayback();
 }
 
+void uiTestCommand(const String &line) {
+  if (line == "fav") toggleFavorite();
+  else if (line.startsWith("sleep ")) setSleepTimer(constrain(line.substring(6).toInt(), 0, SLEEP_CHOICES - 1));
+  else if (line.startsWith("sleepsec ")) {  // a timed choice that ends in N seconds
+    setSleepTimer(1);
+    sleepAt = (millis() + line.substring(9).toInt() * 1000UL) | 1;
+  }
+}
+
 void uiBtKey(BtKey key) {
   switch (key) {
     case BT_KEY_PLAY_PAUSE: togglePlayPause(); break;
@@ -3042,6 +3409,14 @@ void uiBtKey(BtKey key) {
 
 static void handleTrackEnded() {
   Serial.println("Track finished");
+  saveLoudness();
+  if (sleepChoice == SLEEP_END_OF_SONG) {  // the sleep timer: this song was the last
+    setSleepTimer(0);
+    stepForward(repeatMode == REPEAT_ALL);  // play then goes on with the next
+    refreshPlaying();
+    flashStatus("Sleep\npaused");
+    return;
+  }
   if (repeatMode == REPEAT_ONE && playIndex >= 0) {
     startPlayback();
   } else if (stepForward(repeatMode == REPEAT_ALL)) {
@@ -3086,7 +3461,7 @@ static void stripJump(int16_t y) {
   while (b < 26 && j->start[b] == j->start[b + 1]) {
     b++;  // empty letter: go to the next one that has entries
   }
-  scrollTo(isGrid(level()) ? j->start[b] / GRID_COLS : j->start[b]);
+  scrollTo(isGrid(level()) ? j->start[b] / GRID_COLS : j->start[b] + jumpOffset(level()));
 }
 
 static void pushLevel(ListKind kind, uint32_t param, const String &title) {
@@ -3147,6 +3522,17 @@ static void pickChoice(uint32_t id, uint8_t i) {
       applyAudioSettings();
       saveAudioSettings();
       logSetting(id);
+      drawRows();
+      return;
+    case S_LEVELLING:
+      levellingOn = i;
+      saveAudioSettings();
+      applyLevelling();  // the playing song too
+      logSetting(id);
+      drawRows();
+      return;
+    case S_SLEEP_TIMER:
+      setSleepTimer(i);
       drawRows();
       return;
     case S_ART: {
@@ -3228,13 +3614,14 @@ static void tapBluetooth(uint32_t id) {
   if (id != BTR_FORGET) btForgetArmedAt = 0;
   switch (id) {
     case BTR_SWITCH:
-      if (st == BT_RESTART) {
+      btSetEnabled(st == BT_OFF);
+      if (btState() == BT_RESTART) {  // off at boot: its memory is only kept from a start
         Serial.println("[bt] restarting to turn Bluetooth on");
+        uiShowMessage("Turning Bluetooth on", "Restarting...");
         audioStop();
-        delay(100);
+        delay(600);
         ESP.restart();
       }
-      btSetEnabled(st == BT_OFF);
       break;
     case BTR_DEVICE:
       if (st == BT_PAUSED) {
@@ -3269,6 +3656,7 @@ static void playAll(const Level &l, bool shuffle) {
     c = levelContext(l);
   }
   if (!c.count) return;
+  c = playableContext(c);
   shuffleOn = shuffle;
   savePlayModes();
   playCtx = c;
@@ -3314,6 +3702,7 @@ static void tapRow(int r) {
       else pushLevel(L_SETTINGS_GROUP, row.id, kGroupNames[row.id]);
       break;
     case R_BT: tapBluetooth(row.id); break;
+    case R_LIST: pushLevel(row.id == 0 ? L_FAVORITES : row.id == 1 ? L_RECENT : L_MOST_PLAYED, 0, row.line1); break;
     case R_CHOICE: pickChoice(l.param, row.id); break;
     case R_ACTIONS: playAll(l, pressX >= 10 + (LIST_W - 2 * 10 - ACTIONS_GAP) / 2 + ACTIONS_GAP / 2); break;
     default: break;
@@ -3556,7 +3945,9 @@ static void nowTouch(TouchPhase phase, int16_t x, int16_t y) {
     return;
   }
   if (y < NP_HEADER_H + 6) {
-    if (x < 48) closeNow();  } else if (y >= NP_BAR_Y && y < NP_BAR_Y + NP_BAR_H) {  // seek bar
+    if (x < 48) closeNow();
+    else if (x >= NP_HEART_X - 12) toggleFavorite();
+  } else if (y >= NP_BAR_Y && y < NP_BAR_Y + NP_BAR_H) {  // seek bar
     if (current.durationMs) {
       seekTo(static_cast<uint64_t>(constrain(x - NP_BAR_X, 0, NP_BAR_W)) * current.durationMs / NP_BAR_W);
       NowDraw unmute;
@@ -3845,7 +4236,7 @@ void uiTick() {
 
   tickList();
   // The library into PSRAM, a file at a time while nobody is touching.
-  if (!listMoving() && !touchDown && millis() - lastTouchAt > 300) Catalog::warmStep();
+  if (!listMoving() && !touchDown && millis() - lastTouchAt > 300 && Catalog::warmStep()) keyIndexStep();
   if (!listMoving() && !nowOpen) {
     heroTick();
     if (!touchDown && millis() - lastTouchAt > 300) gridTick();
@@ -3876,9 +4267,11 @@ void uiTick() {
     }
   }
 
+  sleepTick();
   static uint32_t lastSlow = 0;
   if (millis() - lastSlow > 500) {
     lastSlow = millis();
+    playsTick();
     if (audioState() == PLAYING) {
       if (nowOpen) {
         NowDraw unmute;

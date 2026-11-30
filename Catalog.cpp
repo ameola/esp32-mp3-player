@@ -91,6 +91,10 @@ uint32_t songCount() {
   return isOpen() ? songs.count() : 0;
 }
 
+void setSongReadAhead(uint32_t bytes) {
+  songs.setReadAhead(bytes);
+}
+
 bool song(uint32_t id, Track &out) {
   SongRecord r;
   if (!isOpen() || !songs.read(id, &r)) {

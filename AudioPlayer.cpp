@@ -94,6 +94,91 @@ struct Biquad {
   void clear() { x1 = x2 = y1 = y2 = 0; }
 };
 
+// Loudness of what plays (ITU-R BS.1770: K-weighting, 400 ms blocks,
+// gated at -70 LUFS and 10 LU below the ungated mean), as ReplayGain 2 and
+// the streaming services measure it. Volume levelling learns each song's
+// from its plays (few files carry ReplayGain tags). Block loudness goes into
+// a histogram (0.5 LU bins) so both gates can be applied at the end. Fed by
+// the decoder task before tone and volume; read by the UI (a stale read is
+// harmless).
+class LoudnessMeter {
+public:
+  static constexpr int BINS = 140;  // -70 .. 0 LUFS
+
+  void setRate(float rate) {
+    blockLen = static_cast<uint32_t>(rate * 0.4f);
+    // pyloudnorm's K-weighting at any rate: a high shelf (+4 dB above
+    // ~1.7 kHz), then a high-pass at ~38 Hz.
+    pre.shelf(true, 1681.97f, rate, 3.99984f);
+    const float w = 2.0f * PI * 38.1355f / rate, c = cosf(w), alpha = sinf(w) / (2.0f * 0.500327f);
+    const float a0 = 1 + alpha;
+    hp.b0 = (1 + c) / 2 / a0, hp.b1 = -(1 + c) / a0, hp.b2 = (1 + c) / 2 / a0;
+    hp.a1 = -2 * c / a0, hp.a2 = (1 - alpha) / a0;
+    preR = pre;
+    hpR = hp;
+    reset();
+  }
+
+  void reset() {
+    pre.clear(), preR.clear(), hp.clear(), hpR.clear();
+    acc = 0;
+    n = 0;
+    blocks = 0;
+    peak = 0;
+    memset(hist, 0, sizeof(hist));
+  }
+
+  void add(int16_t l, int16_t r, bool mono) {
+    const int16_t al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+    if (al > peak) peak = al;
+    if (ar > peak) peak = ar;
+    const float yl = hp.run(pre.run(l * (1.0f / 32768.0f)));
+    acc += yl * yl;
+    if (!mono) {
+      const float yr = hpR.run(preR.run(r * (1.0f / 32768.0f)));
+      acc += yr * yr;
+    }
+    if (++n < blockLen) return;
+    const float lufs = -0.691f + 10.0f * log10f(acc / n + 1e-12f);
+    if (lufs > -70.0f) {
+      hist[min(BINS - 1, static_cast<int>((lufs + 70.0f) * 2.0f))]++;
+      blocks = blocks + 1;
+    }
+    acc = 0;
+    n = 0;
+  }
+
+  // Integrated loudness (LUFS) and peak (1.0 full scale) of the gated
+  // blocks so far; false if there are none.
+  bool result(float &lufs, float &peakOut, uint32_t &seconds) const {
+    seconds = blocks * 2 / 5;
+    peakOut = peak / 32768.0f;
+    auto mean = [&](int from) {
+      double e = 0;
+      uint32_t count = 0;
+      for (int b = from; b < BINS; b++) {
+        if (!hist[b]) continue;
+        e += hist[b] * pow(10.0, (-70.0 + (b + 0.5) / 2.0 + 0.691) / 10.0);
+        count += hist[b];
+      }
+      return count ? -0.691 + 10.0 * log10(e / count) : -99.0;
+    };
+    const double ungated = mean(0);
+    if (ungated < -70) return false;
+    const int gate = max(0, static_cast<int>((ungated - 10.0 + 70.0) * 2.0));
+    lufs = mean(gate);
+    return lufs > -70;
+  }
+
+private:
+  Biquad pre, preR, hp, hpR;
+  float acc = 0;
+  uint32_t n = 0, blockLen = 17640;
+  volatile uint32_t blocks = 0;
+  volatile int16_t peak = 0;
+  uint16_t hist[BINS] = {};
+};
+
 // Bluetooth output: while headphones stream, samples go to this ring
 // instead of I2S (which then plays silence), in stereo at 44.1 kHz, the one
 // rate the A2DP source's SBC encoder takes (other rates are resampled,
@@ -188,8 +273,10 @@ public:
         return false;  // DMA ring full: try again on the next loop
       }
     }
+    if (btRoute && btSpace() < 4) return false;  // offered again: measured once
     int16_t ms[2] = {sample[0], sample[1]};
     MakeSampleStereo16(ms);
+    meter.add(ms[LEFTCHANNEL], ms[RIGHTCHANNEL], channels == 1);
     if (btRoute) return consumeBt(ms);
     if (mono) {
       int32_t v = (ms[LEFTCHANNEL] + ms[RIGHTCHANNEL]) >> 1;
@@ -199,8 +286,8 @@ public:
       }
       ms[LEFTCHANNEL] = ms[RIGHTCHANNEL] = v & 0xffff;
     }
-    stage[pending++] = (static_cast<uint32_t>(Amplify(ms[RIGHTCHANNEL])) << 16) |
-                       (Amplify(ms[LEFTCHANNEL]) & 0xffff);
+    stage[pending++] = (static_cast<uint32_t>(static_cast<uint16_t>(amp(ms[RIGHTCHANNEL]))) << 16) |
+                       static_cast<uint16_t>(amp(ms[LEFTCHANNEL]));
     return true;
   }
 
@@ -208,6 +295,14 @@ public:
     if (!btRoute) drain();
     return true;
   }
+
+  // Output gain, 16.16 fixed point: volume, its limit, the song's levelling
+  // and the sleep timer's fade in one (audioSetVolume and friends). The
+  // library's Amplify() has 1/64 steps, too coarse for a fade or a level
+  // in tenths of a dB at low volume.
+  LoudnessMeter meter;  // what plays (volume levelling)
+
+  void setGain(float g) { gainQ16.store(static_cast<int32_t>(g * 65536.0f + 0.5f), std::memory_order_relaxed); }
 
   // True when no more samples fit until the DMA ring plays some out.
   bool full() const {
@@ -243,6 +338,12 @@ private:
   float btPhase = 0;
   int16_t btPrev[2] = {0, 0};
 
+  std::atomic<int32_t> gainQ16{0};
+  int16_t amp(int16_t s) const {
+    const int32_t v = static_cast<int32_t>((static_cast<int64_t>(s) * gainQ16.load(std::memory_order_relaxed)) >> 16);
+    return v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+  }
+
   static int16_t clamp16(float y) {
     return y > 32767.0f ? 32767 : y < -32768.0f ? -32768 : static_cast<int16_t>(y);
   }
@@ -254,8 +355,8 @@ private:
       l = clamp16(treble.run(bass.run(l * preamp)));
       r = clamp16(trebleR.run(bassR.run(r * preamp)));
     }
-    l = Amplify(l);
-    r = Amplify(r);
+    l = amp(l);
+    r = amp(r);
     const uint32_t rate = hertz > 0 ? hertz : BT_RATE;
     uint32_t head = btHead.load();
     if (rate == BT_RATE) {
@@ -288,7 +389,12 @@ private:
     bassR = bass;
     trebleR = treble;
     preamp = powf(10.0f, -max<int>(0, max(bassDb, trebleDb)) / 40.0f);
+    if (rate != meterRate) {  // a new rate restarts the measurement (rare: mixed-rate files)
+      meterRate = rate;
+      meter.setRate(rate);
+    }
   }
+  float meterRate = 0;
 
   // Moves as many staged samples into the DMA ring as fit, without waiting.
   void drain() {
@@ -891,10 +997,32 @@ uint32_t audioFileSize() {
   return engineUp ? audioFile->getSize() : resumeSize;
 }
 
+static float trackGain = 1.0f, fadeGain = 1.0f;
+static void applyGain() {
+  audioOut->setGain(volume * GAIN_PER_STEP * volumeLimit / 100.0f * trackGain * fadeGain);
+}
+
 void audioSetVolume(int level) {
-  AudioLock held;
   volume = constrain(level, 0, VOLUME_STEPS);
-  audioOut->SetGain(volume * GAIN_PER_STEP * volumeLimit / 100.0f);
+  applyGain();
+}
+
+void audioSetTrackGain(float linear) {
+  trackGain = constrain(linear, 0.05f, 4.0f);
+  applyGain();
+}
+
+void audioLoudnessReset() {
+  audioOut->meter.reset();
+}
+
+bool audioLoudness(float &lufs, float &peak, uint32_t &seconds) {
+  return audioOut->meter.result(lufs, peak, seconds);
+}
+
+void audioSetFade(float f) {
+  fadeGain = constrain(f, 0.0f, 1.0f);
+  applyGain();
 }
 
 void audioSetTone(int8_t bassDb, int8_t trebleDb) {

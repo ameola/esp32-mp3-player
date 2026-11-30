@@ -39,6 +39,9 @@ bool warmStep();
 uint32_t songCount();   // every song file (ids 0..songCount-1)
 uint32_t titleCount();  // songs in the lists (title.idx): duplicates left out
 bool song(uint32_t id, Track &out);
+// Reading many songs in id order (a scan): a read-ahead buffer in front of
+// songs.dat (0 turns it off again; it's in PSRAM).
+void setSongReadAhead(uint32_t bytes);
 String songPath(uint32_t id);  // Arduino-style path on the card
 
 // Song ids at positions of the sorted indexes.

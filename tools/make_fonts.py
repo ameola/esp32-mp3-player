@@ -48,6 +48,8 @@ ICONS = {
     "CHECK": (0xE668, False), "PALETTE": (0xE40A, False), "DENSITY": (0xEB9E, False),
     "TEXT_SIZE": (0xE245, False), "CORNER": (0xE920, False), "DOWNLOAD": (0xF090, False),
     "REFRESH": (0xE5D5, False), "MEMORY": (0xE322, False), "BEDTIME": (0xF159, False),
+    "FAVORITE": (0xE87D, True), "HISTORY": (0xE889, False), "TRENDING": (0xE8E5, False),
+    "TIMER": (0xE425, False), "GRAPHIC_EQ": (0xE1B8, False),
 }
 ICON_SIZES = [14, 18, 24]
 

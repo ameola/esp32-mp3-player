@@ -34,6 +34,14 @@ int audioVolume();
 void audioSetTone(int8_t bassDb, int8_t trebleDb);
 // The loudest the volume control goes, in percent of full (Settings > Audio).
 void audioSetVolumeLimit(uint8_t percent);
+// Volume levelling: this song's gain on top of the volume (1: none).
+void audioSetTrackGain(float linear);
+// Sleep timer: fades the output (1 full, 0 silent) without moving the volume.
+void audioSetFade(float f);
+// Loudness of what has played since the last reset (BS.1770: LUFS; peak
+// 1.0 = full scale; seconds measured). False until there is some.
+void audioLoudnessReset();  // at a song's start (not on a seek)
+bool audioLoudness(float &lufs, float &peak, uint32_t &seconds);
 
 // Times the output ran dry during playback (audible gaps), since boot.
 uint32_t audioUnderruns();

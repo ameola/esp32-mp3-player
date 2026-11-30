@@ -20,6 +20,8 @@
 #include "ArtScan.h"
 #include "ArtFetch.h"
 #include "Bluetooth.h"
+#include "ReplayGain.h"
+#include "SongStats.h"
 #include "CardFile.h"
 #include "AudioPlayer.h"
 #include "Catalog.h"
@@ -366,6 +368,45 @@ static void serviceSerialCommands() {
     } else if (line.startsWith("btkey ")) {  // test: a headphone button (play, stop, next, prev)
       const String k = line.substring(6);
       uiBtKey(k == "stop" ? BT_KEY_STOP : k == "next" ? BT_KEY_NEXT : k == "prev" ? BT_KEY_PREV : BT_KEY_PLAY_PAUSE);
+    } else if (line == "stats") {  // favourites, plays, measured loudness
+      float median = 0;
+      const bool haveMedian = SongStats::medianLoudness(median);
+      Serial.printf("[stats] %u favourites, %u played, %u measured, median %s%.1f LUFS\n", SongStats::favoriteCount(),
+                    SongStats::playedCount(), SongStats::measuredCount(), haveMedian ? "" : "(too few) ", median);
+      float lufs, peak;
+      uint32_t secs;
+      if (audioLoudness(lufs, peak, secs)) Serial.printf("[stats] now playing: %.1f LUFS, peak %.3f, %u s measured\n", lufs, peak, secs);
+    } else if (line.startsWith("sleep") || line == "fav") {  // test: the sleep timer's choice (0-6), the heart
+      uiTestCommand(line);
+    } else if (line.startsWith("rgscan")) {  // volume levelling: what N songs across the library carry
+      const int n = max<int>(1, line.length() > 7 ? line.substring(7).toInt() : 200);
+      const uint32_t total = Catalog::titleCount();
+      uint32_t counts[4] = {}, withAlbum = 0, shown = 0;
+      float sum = 0, lo = 99, hi = -99;
+      const uint32_t t0 = millis();
+      for (int i = 0; i < n && total; i++) {
+        uint32_t id;
+        Track t;
+        if (!Catalog::titleSong(static_cast<uint64_t>(i) * total / n, id) || !Catalog::song(id, t)) continue;
+        ReplayGain rg;
+        readReplayGain(Catalog::songPath(id), t.startCluster, t.fileSize, t.audioStart, rg);
+        counts[rg.source == 'I' ? 1 : rg.source == 'A' ? 2 : rg.source == 'L' ? 3 : 0]++;
+        if (rg.hasAlbum) withAlbum++;
+        if (rg.hasTrack) {
+          sum += rg.trackDb;
+          lo = min(lo, rg.trackDb);
+          hi = max(hi, rg.trackDb);
+        }
+        if (rg.source && shown < 12) {
+          shown++;
+          Serial.printf("[rg] %c track %+.2f dB peak %.3f, album %s%+.2f | %s - %s\n", rg.source, rg.trackDb, rg.trackPeak,
+                        rg.hasAlbum ? "" : "(none) ", rg.albumDb, t.artist.c_str(), t.title.c_str());
+        }
+      }
+      const uint32_t tagged = counts[1] + counts[2] + counts[3];
+      Serial.printf("[rg] %d songs in %lu ms: ID3v2 %u, APEv2 %u, LAME header %u, none %u; album gain %u; "
+                    "track gain avg %.1f dB (%.1f to %.1f)\n", n, millis() - t0, counts[1], counts[2], counts[3],
+                    counts[0], withAlbum, tagged ? sum / tagged : 0.0f, lo, hi);
     } else if (line == "btscan") {  // ~10 s; "btstat" lists what it found
       btScan();
     } else if (line.startsWith("btpair ")) {  // "btpair 0": connect to found device 0
@@ -464,6 +505,7 @@ void setup() {
     uiSetLibraryStatus("");
   });
   startLibrary();
+  SongStats::begin();  // favourites, plays, loudness
   memStep("library open");
   btSetKeyHandler(uiBtKey);  // headphone buttons
   btBegin();  // headphones, if Bluetooth is on
